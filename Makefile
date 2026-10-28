@@ -3,7 +3,7 @@
 PYTHON ?= uv run python
 
 ingest:
-	@echo "Not implemented until M1 (ingestion pipeline)."
+	$(PYTHON) -m docspilot.ingest.cli --source $(SOURCE) --strategy $(STRATEGY)
 
 eval:
 	@echo "Not implemented until M4 (evaluation suite)."

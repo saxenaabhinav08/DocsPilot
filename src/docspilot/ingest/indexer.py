@@ -1,0 +1,79 @@
+"""Qdrant indexing with content-hash based incremental updates."""
+
+import hashlib
+from uuid import NAMESPACE_URL, uuid5
+
+from qdrant_client import QdrantClient, models
+
+from docspilot.ingest.chunkers import fixed_size, heading_aware, recursive_character
+from docspilot.ingest.models import Chunk, Document
+
+
+def make_chunks(
+    documents: list[Document], strategy: str, size: int = 1000, overlap: int = 150
+) -> list[Chunk]:
+    """Chunk documents and attach stable IDs and source metadata."""
+    chunked: list[Chunk] = []
+    for doc in documents:
+        if strategy == "heading":
+            parts = heading_aware(doc.text, size, overlap)
+        elif strategy == "fixed":
+            parts = [((), part) for part in fixed_size(doc.text, size, overlap)]
+        elif strategy == "recursive":
+            parts = [((), part) for part in recursive_character(doc.text, size, overlap)]
+        else:
+            raise ValueError(
+                f"Unknown strategy {strategy!r}; expected fixed, recursive, or heading"
+            )
+        for path, text in parts:
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            chunked.append(
+                Chunk(
+                    str(uuid5(NAMESPACE_URL, f"{doc.source}:{doc.url}:{path}:{digest}")),
+                    text,
+                    doc.source,
+                    doc.url,
+                    path,
+                    doc.version,
+                    doc.license,
+                    digest,
+                )
+            )
+    return chunked
+
+
+def index_chunks(client: QdrantClient, collection: str, chunks: list[Chunk]) -> tuple[int, int]:
+    """Upsert changed chunks and remove stale points from the collection."""
+    if not client.collection_exists(collection):
+        client.create_collection(
+            collection, vectors_config=models.VectorParams(size=1, distance=models.Distance.COSINE)
+        )
+    existing = {
+        point.id: (point.payload or {}).get("content_hash")
+        for point in client.scroll(collection, with_payload=True, limit=100000)[0]
+    }
+    changed = [chunk for chunk in chunks if existing.get(chunk.id) != chunk.content_hash]
+    stale = set(existing) - {chunk.id for chunk in chunks}
+    if changed:
+        client.upsert(
+            collection,
+            points=[
+                models.PointStruct(
+                    id=chunk.id,
+                    vector=[1.0],
+                    payload={
+                        "text": chunk.text,
+                        "source": chunk.source,
+                        "url": chunk.url,
+                        "heading_path": list(chunk.heading_path),
+                        "version": chunk.version,
+                        "license": chunk.license,
+                        "content_hash": chunk.content_hash,
+                    },
+                )
+                for chunk in changed
+            ],
+        )
+    if stale:
+        client.delete(collection, points_selector=models.PointIdsList(points=list(stale)))
+    return len(changed), len(chunks) - len(changed)

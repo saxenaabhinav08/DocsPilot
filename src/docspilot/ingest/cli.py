@@ -1,0 +1,30 @@
+"""Command line entry point for document ingestion."""
+
+import argparse
+from pathlib import Path
+
+from qdrant_client import QdrantClient
+
+from docspilot.ingest.indexer import index_chunks, make_chunks
+from docspilot.ingest.loader import load_source
+
+
+def main() -> None:
+    """Load, chunk, and index one configured documentation source."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--strategy", choices=("fixed", "recursive", "heading"), required=True)
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[3]
+    docs = load_source(root / "sources.yaml", args.source, root / ".data" / "sources")
+    chunks = make_chunks(docs, args.strategy)
+    client = QdrantClient(path=str(root / ".data" / "qdrant"))
+    changed, unchanged = index_chunks(client, f"docspilot_{args.source}", chunks)
+    print(
+        f"source={args.source} documents={len(docs)} strategy={args.strategy} "
+        f"chunks={len(chunks)} indexed={changed} unchanged={unchanged}"
+    )
+
+
+if __name__ == "__main__":
+    main()

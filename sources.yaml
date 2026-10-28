@@ -1,0 +1,12 @@
+fastapi:
+  repo: https://github.com/fastapi/fastapi.git
+  docs_path: docs/en/docs
+  base_url: https://fastapi.tiangolo.com
+  version: upstream-main
+  license: MIT
+pydantic:
+  repo: https://github.com/pydantic/pydantic.git
+  docs_path: docs
+  base_url: https://docs.pydantic.dev/latest
+  version: upstream-main
+  license: MIT
