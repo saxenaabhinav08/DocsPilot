@@ -129,6 +129,7 @@ class HttpGenerator:
         rpm: int,
         timeout: float,
         max_retries: int,
+        limiter: RateLimiter | None = None,
     ) -> None:
         """Configure an HTTP provider without making a network request."""
         if not api_key:
@@ -137,7 +138,7 @@ class HttpGenerator:
         self.model = model
         self.endpoint = endpoint.rstrip("/")
         self.api_key = api_key
-        self.limiter = RateLimiter(rpm)
+        self.limiter = limiter or RateLimiter(rpm)
         self.timeout = timeout
         self.max_retries = max_retries
 
@@ -147,9 +148,9 @@ class HttpGenerator:
             url = f"{self.endpoint}/models/{self.model}:streamGenerateContent?alt=sse"
             headers = {"x-goog-api-key": self.api_key}
             body: dict[str, object] = {
-                "system_instruction": {"parts": [{"text": request.system}]},
+                "systemInstruction": {"parts": [{"text": request.system}]},
                 "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
-                "generation_config": {
+                "generationConfig": {
                     "temperature": request.temperature,
                     "max_output_tokens": request.max_output_tokens,
                 },
@@ -216,3 +217,7 @@ class HttpGenerator:
                         return
             except httpx.HTTPStatusError:
                 raise
+            except (httpx.TimeoutException, httpx.TransportError):
+                if attempt >= self.max_retries:
+                    raise
+                await asyncio.sleep(min(2**attempt, 8))

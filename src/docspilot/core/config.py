@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,9 +36,13 @@ class Settings(BaseSettings):
     generation_gemini_model: str = "gemini-3.8-flash"
     generation_gemini_endpoint: str = "https://generativelanguage.googleapis.com/v1beta"
     generation_gemini_rpm: int = 5
+    generation_gemini_input_usd_per_million: float = 0.75
+    generation_gemini_output_usd_per_million: float = 3.75
     generation_groq_model: str = "openai/gpt-oss-20b"
     generation_groq_endpoint: str = "https://api.groq.com/openai/v1"
     generation_groq_rpm: int = 5
+    generation_groq_input_usd_per_million: float = 0.075
+    generation_groq_output_usd_per_million: float = 0.30
     generation_temperature: float = 0.0
     generation_max_output_tokens: int = 512
     generation_timeout_seconds: float = 30.0
@@ -45,6 +50,8 @@ class Settings(BaseSettings):
     generation_max_query_chars: int = 2000
     generation_context_token_budget: int = 6000
     generation_cache_path: str = ".data/generation.sqlite3"
+    generation_gemini_api_key: SecretStr | None = None
+    generation_groq_api_key: SecretStr | None = None
 
 
 @lru_cache

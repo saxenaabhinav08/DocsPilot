@@ -17,6 +17,23 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
+        safe_fields = (
+            "provider",
+            "model",
+            "prompt_tokens",
+            "completion_tokens",
+            "retrieval_ms",
+            "generate_ms",
+            "ttft_ms",
+            "cache_hit",
+            "top_dense_cosine",
+            "top_reranker_score",
+            "notional_cost_usd",
+            "error_type",
+        )
+        payload.update(
+            {field: getattr(record, field) for field in safe_fields if hasattr(record, field)}
+        )
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload, ensure_ascii=False)

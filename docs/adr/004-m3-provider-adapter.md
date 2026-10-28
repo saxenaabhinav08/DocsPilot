@@ -10,6 +10,10 @@
   configurable local limiter default of 5 requests/minute. This is an application cap, not a
   representation of account quota: Gemini quotas vary by project/tier and Groq quotas by plan
   and model, so operators must check provider dashboards.
+- Notional token prices are configurable for telemetry only. The checked-in Gemini defaults are
+  $0.75 input / $3.75 output per million tokens (Gemini 3.8 Flash introductory pricing through
+  2026-12-31); Groq defaults are $0.075 / $0.30 for GPT-OSS 20B. These values do not authorize
+  paid-tier use and actual spend remains zero only when the account stays within its free tier.
 - Cache: stdlib SQLite under ignored `.data/`, keyed by SHA-256 of provider, model, generation
   parameters, system instructions and prompt; store response text and usage. Cache hits are
   replayed through the same downstream streaming and validation path.
@@ -22,5 +26,7 @@
   responses, so they remain local under `.data/` and must not be committed.
 - References: [Gemini models](https://ai.google.dev/gemini-api/docs/models),
   [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits),
+  [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing),
   [Groq API reference](https://console.groq.com/docs/api-reference),
+  [Groq model and pricing](https://console.groq.com/docs/model/openai/gpt-oss-20b),
   [Groq rate limits](https://console.groq.com/docs/rate-limits).
