@@ -1,9 +1,12 @@
-.PHONY: ingest eval serve test lint report type-check
+.PHONY: ingest search eval serve test lint report type-check
 
 PYTHON ?= uv run python
 
 ingest:
 	$(PYTHON) -m docspilot.ingest.cli --source $(SOURCE) --strategy $(STRATEGY)
+
+search:
+	$(PYTHON) -m docspilot.cli search "$(QUERY)"
 
 eval:
 	@echo "Not implemented until M4 (evaluation suite)."

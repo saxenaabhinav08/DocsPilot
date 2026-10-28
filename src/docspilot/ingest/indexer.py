@@ -7,6 +7,7 @@ from qdrant_client import QdrantClient, models
 
 from docspilot.ingest.chunkers import fixed_size, heading_aware, recursive_character
 from docspilot.ingest.models import Chunk, Document
+from docspilot.retrieval.components import Embedder
 
 
 def make_chunks(
@@ -42,11 +43,24 @@ def make_chunks(
     return chunked
 
 
-def index_chunks(client: QdrantClient, collection: str, chunks: list[Chunk]) -> tuple[int, int]:
+def index_chunks(
+    client: QdrantClient,
+    collection: str,
+    chunks: list[Chunk],
+    embedder: Embedder,
+) -> tuple[int, int]:
     """Upsert changed chunks and remove stale points from the collection."""
+    vectors = embedder.encode([chunk.text for chunk in chunks])
+    vector_size = len(vectors[0]) if vectors else 384
+    if client.collection_exists(collection):
+        config = client.get_collection(collection).config.params.vectors
+        existing_size = config.size if isinstance(config, models.VectorParams) else None
+        if existing_size != vector_size:
+            client.delete_collection(collection)
     if not client.collection_exists(collection):
         client.create_collection(
-            collection, vectors_config=models.VectorParams(size=1, distance=models.Distance.COSINE)
+            collection,
+            vectors_config=models.VectorParams(size=vector_size, distance=models.Distance.COSINE),
         )
     existing = {
         point.id: (point.payload or {}).get("content_hash")
@@ -54,13 +68,14 @@ def index_chunks(client: QdrantClient, collection: str, chunks: list[Chunk]) -> 
     }
     changed = [chunk for chunk in chunks if existing.get(chunk.id) != chunk.content_hash]
     stale = set(existing) - {chunk.id for chunk in chunks}
+    vectors_by_id = dict(zip((chunk.id for chunk in chunks), vectors, strict=True))
     if changed:
         client.upsert(
             collection,
             points=[
                 models.PointStruct(
                     id=chunk.id,
-                    vector=[1.0],
+                    vector=vectors_by_id[chunk.id],
                     payload={
                         "text": chunk.text,
                         "source": chunk.source,

@@ -5,8 +5,10 @@ from pathlib import Path
 
 from qdrant_client import QdrantClient
 
+from docspilot.core.config import get_settings
 from docspilot.ingest.indexer import index_chunks, make_chunks
 from docspilot.ingest.loader import load_source
+from docspilot.retrieval.components import SentenceTransformerEmbedder
 
 
 def main() -> None:
@@ -19,7 +21,9 @@ def main() -> None:
     docs = load_source(root / "sources.yaml", args.source, root / ".data" / "sources")
     chunks = make_chunks(docs, args.strategy)
     client = QdrantClient(path=str(root / ".data" / "qdrant"))
-    changed, unchanged = index_chunks(client, f"docspilot_{args.source}", chunks)
+    settings = get_settings()
+    embedder = SentenceTransformerEmbedder(settings.embedding_model)
+    changed, unchanged = index_chunks(client, f"docspilot_{args.source}", chunks, embedder)
     print(
         f"source={args.source} documents={len(docs)} strategy={args.strategy} "
         f"chunks={len(chunks)} indexed={changed} unchanged={unchanged}"

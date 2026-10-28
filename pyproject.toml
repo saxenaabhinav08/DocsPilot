@@ -4,13 +4,19 @@ version = "0.1.0"
 description = "Grounded answers over open-source documentation."
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
+
 dependencies = [
     "fastapi==0.115.12",
     "pydantic-settings==2.8.1",
     "pyyaml==6.0.2",
     "qdrant-client==1.13.3",
+    "rank-bm25==0.2.2",
+    "sentence-transformers==3.4.1",
     "uvicorn[standard]==0.34.0",
 ]
+
+[project.scripts]
+docspilot = "docspilot.cli:main"
 
 [dependency-groups]
 dev = [
