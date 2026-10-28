@@ -1,0 +1,30 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DOCSPILOT_ENV: ${DOCSPILOT_ENV:-development}
+      DOCSPILOT_LOG_LEVEL: ${DOCSPILOT_LOG_LEVEL:-INFO}
+      DOCSPILOT_HOST: 0.0.0.0
+      DOCSPILOT_PORT: 8000
+      DOCSPILOT_QDRANT_URL: http://qdrant:6333
+    depends_on:
+      qdrant:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+volumes:
+  qdrant_data:
+
