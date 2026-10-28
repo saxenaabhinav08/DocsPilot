@@ -22,8 +22,9 @@
 - Alternatives: provider SDKs add dependency weight and duplicate interfaces; an external cache
   dependency is unnecessary because SQLite is in the standard library.
 - Consequences: no provider calls occur during construction. Network calls are asynchronous,
-  bounded by timeout and retry 429s with exponential delay. Cache files contain prompts and
-  responses, so they remain local under `.data/` and must not be committed.
+  bounded by timeout and retry transient failures with exponential delay. The SQLite cache stores
+  generated responses and usage; prompts contribute to the one-way cache digest and are not stored.
+  Cache data remains under ignored `.data/` and must not be committed.
 - References: [Gemini models](https://ai.google.dev/gemini-api/docs/models),
   [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits),
   [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing),

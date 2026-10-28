@@ -1,8 +1,11 @@
 """User-facing DocsPilot command line interface."""
 
 import argparse
+import json
 import sys
 from pathlib import Path
+
+import httpx
 
 from docspilot.core.config import get_settings
 from docspilot.core.qdrant import create_qdrant_client
@@ -96,6 +99,9 @@ def main() -> None:
     search_parser.add_argument("query")
     search_parser.add_argument("--source", action="append", dest="sources")
     search_parser.add_argument("--strategy", choices=STRATEGIES)
+    ask_parser = subparsers.add_parser("ask", help="ask a grounded question over documentation")
+    ask_parser.add_argument("query")
+    ask_parser.add_argument("--source", action="append", dest="sources")
     args = parser.parse_args()
     if args.command == "search":
         settings = get_settings()
@@ -108,6 +114,74 @@ def main() -> None:
             )
         except ValueError as error:
             parser.error(str(error))
+    elif args.command == "ask":
+        _ask(args.query, args.sources)
+
+
+def _ask(query: str, sources: list[str] | None) -> None:
+    """Stream a request through the local API's shared retrieval and generation service."""
+    settings = get_settings()
+    endpoint = f"{settings.api_url.rstrip('/')}/v1/ask"
+    timeout = httpx.Timeout(connect=10.0, read=None, write=10.0, pool=10.0)
+    event_name = ""
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            with client.stream(
+                "POST", endpoint, json={"query": query, "sources": sources}
+            ) as response:
+                if response.status_code >= 400:
+                    message = response.read().decode("utf-8", errors="replace")
+                    print(f"Ask failed ({response.status_code}): {message}", file=sys.stderr)
+                    raise SystemExit(1)
+                for line in response.iter_lines():
+                    if line.startswith("event:"):
+                        event_name = line.removeprefix("event:").strip()
+                    elif line.startswith("data:"):
+                        _print_ask_event(event_name, line.removeprefix("data:").strip())
+    except httpx.HTTPError as error:
+        print(
+            f"Cannot reach DocsPilot at {settings.api_url}: {type(error).__name__}. "
+            "Start it with `uv run uvicorn docspilot.api.app:app --reload`.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from error
+
+
+def _print_ask_event(event: str, payload_text: str) -> None:
+    """Render one API event without duplicating retrieval or generation logic."""
+    payload = json.loads(payload_text)
+    if event == "sources":
+        searched = (
+            ", ".join(
+                f"{source} ({count} chunks)"
+                for source, count in payload.get("searched", {}).items()
+            )
+            or "none"
+        )
+        skipped = (
+            "; ".join(
+                f"{source}: {reason}" for source, reason in payload.get("skipped", {}).items()
+            )
+            or "none"
+        )
+        print(f"Sources: searched {searched}; skipped {skipped}")
+    elif event == "token":
+        print(payload.get("text", ""), end="", flush=True)
+    elif event == "final":
+        print()
+        for citation in payload.get("citations", []):
+            heading = " > ".join(citation.get("heading_path", [])) or "(no heading)"
+            print(
+                f"[{citation['id']}] {citation['source']}: {heading} — {citation['url']} "
+                f"({citation['version']}, {citation['license']})"
+            )
+        if payload.get("flags"):
+            print("Flags: " + ", ".join(payload["flags"]))
+    elif event == "refusal":
+        print(payload["message"])
+    elif event == "error":
+        print(payload["message"], file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

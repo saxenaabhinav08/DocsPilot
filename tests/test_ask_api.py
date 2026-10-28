@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -198,6 +199,7 @@ def test_stream_event_order_and_trusted_final_citations(
     assert citation["heading_path"] == ["Dependencies"]
     assert citation["version"] == "v1" and citation["license"] == "MIT"
     assert "ttft_ms" in events[-2][1]
+    assert events[-2][1]["notional_cost_usd"] > 0
 
 
 def test_empty_retrieval_refuses_without_provider_call(monkeypatch: object, tmp_path: Path) -> None:
@@ -214,6 +216,32 @@ def test_empty_retrieval_refuses_without_provider_call(monkeypatch: object, tmp_
     assert [name for name, _ in events] == ["sources", "refusal", "usage", "done"]
     assert events[1][1]["message"] == "I couldn't find this in the docs."
     assert generator.calls == 0
+
+
+@pytest.mark.parametrize(
+    "answer", ["Unsupported statement [99].", "[[DOCSPILOT_INSUFFICIENT_CONTEXT]]"]
+)
+def test_uncited_or_sentinel_answer_uses_refusal_sequence_without_tokens(
+    monkeypatch: object, tmp_path: Path, answer: str
+) -> None:
+    """No-valid-citation and sentinel responses cannot leak partial answer tokens."""
+    retriever = FakeRetriever()
+    settings = base_settings(generation_gemini_api_key=SecretStr("test-only"))
+    configure_app(monkeypatch, tmp_path, settings, retriever)
+    generator = FakeGenerator(answer)
+    monkeypatch.setattr(app_module, "HttpGenerator", lambda **kwargs: generator)
+    with TestClient(app_module.app) as client:
+        response = client.post("/v1/ask", json={"query": "question"})
+
+    events = decode_events(response.text)
+    assert [name for name, _ in events] == ["sources", "refusal", "usage", "done"]
+    assert events[1][1]["message"] == "I couldn't find this in the docs."
+
+
+def test_whitespace_query_is_rejected_by_request_schema() -> None:
+    """Whitespace-only questions are invalid before retrieval or credential checks."""
+    response = TestClient(app_module.app).post("/v1/ask", json={"query": "  "})
+    assert response.status_code == 422
 
 
 def test_query_length_is_configurable_and_validated(monkeypatch: object, tmp_path: Path) -> None:
@@ -292,8 +320,12 @@ def test_explicitly_enabled_fallback_is_used_before_any_primary_output(
     )
     with TestClient(app_module.app) as client:
         response = client.post("/v1/ask", json={"query": "question"})
+        cached = client.post("/v1/ask", json={"query": "question"})
 
     events = decode_events(response.text)
+    cached_events = decode_events(cached.text)
     assert events[-3][0] == "final"
     assert events[-2][1]["provider"] == "groq"
+    assert cached_events[-2][1]["provider"] == "groq"
+    assert cached_events[-2][1]["cache_hit"] is True
     assert primary.calls == fallback.calls == 1

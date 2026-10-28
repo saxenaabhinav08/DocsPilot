@@ -74,15 +74,30 @@ async def answer_events(
     generated_any = False
     valid_numbers = {citation.number for citation in context.citations}
     citation_seen = False
-    cache_hit = False
-    cache_key = ""
     attempts = [generator, *fallback_generators]
+    cached_attempt: tuple[Generator, str, tuple[str, dict[str, int]]] | None = None
+    for candidate in attempts:
+        candidate_request = GenerationRequest(
+            prompt, system, candidate.model, temperature, max_output_tokens
+        )
+        candidate_key = cache.key(candidate.provider, candidate_request)
+        candidate_response = cache.get(candidate_key)
+        if candidate_response is not None:
+            cached_attempt = (candidate, candidate_key, candidate_response)
+            break
+    if cached_attempt is not None:
+        attempts = [cached_attempt[0]]
+    cache_hit = cached_attempt is not None
+    cache_key = ""
     for attempt_index, candidate in enumerate(attempts):
         generator = candidate
         request = GenerationRequest(prompt, system, candidate.model, temperature, max_output_tokens)
         cache_key = cache.key(candidate.provider, request)
-        cached = cache.get(cache_key)
-        cache_hit = cached is not None
+        cached = (
+            cached_attempt[2]
+            if cached_attempt is not None and candidate is cached_attempt[0]
+            else None
+        )
         if cached:
             response, cached_usage = cached
             chunks: AsyncIterator[ProviderChunk] = _replay(response, cached_usage)
@@ -138,7 +153,19 @@ async def answer_events(
                 continue
             logger.warning(
                 "generation_stream_failed",
-                extra={"provider": candidate.provider, "error_type": type(error).__name__},
+                extra={
+                    "provider": candidate.provider,
+                    "model": candidate.model,
+                    "error_type": type(error).__name__,
+                    "retrieval_ms": retrieval_seconds * 1000,
+                    "generate_ms": (time.perf_counter() - started) * 1000,
+                    "top_dense_cosine": retrieval.chunks[0].stage_scores.get("dense")
+                    if retrieval.chunks
+                    else None,
+                    "top_reranker_score": retrieval.chunks[0].stage_scores.get("rerank")
+                    if retrieval.chunks
+                    else None,
+                },
             )
             yield sse_event("error", {"message": "Generation failed. Please try again."})
             return

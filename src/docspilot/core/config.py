@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     generation_max_query_chars: int = 2000
     generation_context_token_budget: int = 6000
     generation_cache_path: str = ".data/generation.sqlite3"
+    api_url: str = "http://127.0.0.1:8000"
     generation_gemini_api_key: SecretStr | None = None
     generation_groq_api_key: SecretStr | None = None
 

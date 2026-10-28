@@ -8,3 +8,27 @@ Search all configured sources with `docspilot search "How do I declare a respons
 
 Qdrant mode is shared by ingestion and retrieval: when `DOCSPILOT_QDRANT_URL` is set, both use that server; when unset, both use embedded storage at `.data/qdrant`. The example environment selects server mode. Embedded Qdrant holds an exclusive file lock, so stop the DocsPilot server before running ingestion against the same embedded path. Retrieval loads BM25 indexes once at API startup and queries the dense vectors already stored in Qdrant.
 
+## Grounded answers
+
+Start the API with `uv run uvicorn docspilot.api.app:app --reload`, then use
+`docspilot ask "How do I declare a response model?"` (or use repeatable `--source fastapi
+--source pydantic` options to filter). The CLI is an HTTP streaming client of the same `/v1/ask` service; set
+`DOCSPILOT_API_URL` if the server is not at `http://127.0.0.1:8000`. The endpoint emits SSE in
+`sources`, `token*`, `final`, `usage`, `done` order; deterministic refusals emit `sources`,
+`refusal`, `usage`, `done` and mid-stream errors terminate with `error`.
+
+Gemini is the configured default generator. Set `DOCSPILOT_GENERATION_GEMINI_API_KEY` in the
+environment or local `.env`; missing credentials return HTTP 503 before retrieval or provider
+activity. Groq is only used as a fallback when
+`DOCSPILOT_GENERATION_GROQ_FALLBACK_ENABLED=true` and its key is also configured. Fallback is
+attempted only when the selected provider fails before producing text. Provider calls are not
+made by tests. Cache entries live in ignored `.data/generation.sqlite3`; cache keys are hashed,
+while response text and token usage are stored locally for replay through citation validation.
+The configured request limiter is a local safety cap; actual provider quotas vary by account and
+must be checked in the provider dashboard. Notional per-token prices are configurable and do not
+mean a paid-tier request is allowed.
+
+The citation validator verifies that markers refer to retrieved chunks and maps provenance from
+our metadata. It flags uncited declarative prose, but marker validity is not semantic entailment
+verification. The numeric refusal score threshold remains inactive pending M4 calibration.
+

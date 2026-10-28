@@ -130,6 +130,7 @@ class HttpGenerator:
         timeout: float,
         max_retries: int,
         limiter: RateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """Configure an HTTP provider without making a network request."""
         if not api_key:
@@ -141,6 +142,7 @@ class HttpGenerator:
         self.limiter = limiter or RateLimiter(rpm)
         self.timeout = timeout
         self.max_retries = max_retries
+        self.transport = transport
 
     async def stream(self, request: GenerationRequest) -> AsyncIterator[ProviderChunk]:
         """Stream provider text and usage, retrying rate limits before output begins."""
@@ -172,9 +174,14 @@ class HttpGenerator:
         for attempt in range(self.max_retries + 1):
             await self.limiter.acquire()
             try:
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with httpx.AsyncClient(
+                    timeout=self.timeout, transport=self.transport
+                ) as client:
                     async with client.stream("POST", url, headers=headers, json=body) as response:
-                        if response.status_code == 429 and attempt < self.max_retries:
+                        if (
+                            response.status_code in {429, 500, 502, 503, 504}
+                            and attempt < self.max_retries
+                        ):
                             await asyncio.sleep(min(2**attempt, 8))
                             continue
                         response.raise_for_status()

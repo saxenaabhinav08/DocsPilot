@@ -1,10 +1,20 @@
 """Offline tests for generation provider configuration and local cache."""
 
+import asyncio
+import json
 from pathlib import Path
 
+import httpx
 import pytest
 
-from docspilot.generation.providers import GenerationCache, GenerationRequest, HttpGenerator
+from docspilot.generation import providers
+from docspilot.generation.providers import (
+    GenerationCache,
+    GenerationRequest,
+    HttpGenerator,
+    ProviderChunk,
+    RateLimiter,
+)
 
 
 def request(prompt: str = "private prompt") -> GenerationRequest:
@@ -47,3 +57,108 @@ def test_http_generator_rejects_missing_selected_provider_key() -> None:
             timeout=1,
             max_retries=0,
         )
+
+
+def test_rate_limiter_waits_for_window_using_local_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The process limiter spaces requests without sleeping in real time during tests."""
+    clock = [100.0]
+    waits: list[float] = []
+
+    def monotonic() -> float:
+        return clock[0]
+
+    async def advance(seconds: float) -> None:
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(providers.time, "monotonic", monotonic)
+    monkeypatch.setattr(providers.asyncio, "sleep", advance)
+
+    async def run() -> None:
+        limiter = RateLimiter(1)
+        await limiter.acquire()
+        await limiter.acquire()
+
+    asyncio.run(run())
+    assert waits == [60.0]
+
+
+def test_gemini_adapter_retries_429_and_parses_sse_without_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini request and 429 retry use the mocked HTTP transport only."""
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, request=request)
+        payload = {
+            "candidates": [{"content": {"parts": [{"text": "hello"}]}}],
+            "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 2},
+        }
+        return httpx.Response(
+            200,
+            text=f"data: {json.dumps(payload)}\n\n",
+            request=request,
+        )
+
+    async def no_delay(seconds: float) -> None:
+        del seconds
+
+    monkeypatch.setattr(providers.asyncio, "sleep", no_delay)
+    generator = HttpGenerator(
+        provider="gemini",
+        model="fixture-model",
+        endpoint="https://gemini.invalid/v1beta",
+        api_key="not-a-real-key",
+        rpm=30,
+        timeout=1,
+        max_retries=1,
+        transport=httpx.MockTransport(handler),
+    )
+
+    async def run() -> list[ProviderChunk]:
+        return [chunk async for chunk in generator.stream(request())]
+
+    chunks = asyncio.run(run())
+    assert calls == 2
+    assert chunks == [ProviderChunk("hello", 7, 2)]
+
+
+def test_http_generator_retries_timeout_before_success_without_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transport timeouts use the configured retry loop without making real requests."""
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadTimeout("fixture timeout", request=request)
+        response_text = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, text=response_text, request=request)
+
+    async def no_delay(seconds: float) -> None:
+        del seconds
+
+    monkeypatch.setattr(providers.asyncio, "sleep", no_delay)
+    generator = HttpGenerator(
+        provider="groq",
+        model="fixture-model",
+        endpoint="https://groq.invalid/openai/v1",
+        api_key="not-a-real-key",
+        rpm=30,
+        timeout=1,
+        max_retries=1,
+        transport=httpx.MockTransport(handler),
+    )
+
+    async def run() -> list[ProviderChunk]:
+        return [chunk async for chunk in generator.stream(request())]
+
+    chunks = asyncio.run(run())
+    assert calls == 2
+    assert chunks == [ProviderChunk("ok", 0, 0)]
