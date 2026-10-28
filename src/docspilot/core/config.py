@@ -20,9 +20,9 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8000
     qdrant_url: str = "http://localhost:6333"
-    qdrant_collection: str = "docspilot_fastapi"
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     reranker_model: str = "BAAI/bge-reranker-base"
+    retrieval_strategy: str = "heading"
     retrieval_dense_enabled: bool = True
     retrieval_bm25_enabled: bool = True
     retrieval_hybrid_enabled: bool = True

@@ -1,6 +1,7 @@
 """Offline integration tests for the configured retrieval pipeline."""
 
 from collections.abc import Sequence
+from pathlib import Path
 
 from qdrant_client import QdrantClient
 
@@ -93,12 +94,30 @@ def test_qdrant_index_stores_dense_vectors_and_is_incremental() -> None:
     client = QdrantClient(":memory:")
     chunks = fixture_chunks()
 
-    assert index_chunks(client, "fixture", chunks, FixtureEmbedder()) == (3, 0)
-    points, _ = client.scroll("fixture", with_vectors=True, with_payload=True)
-    assert len(points) == 3
+    sources_file = Path("sources.yaml")
+    source_chunks = [chunk for chunk in chunks if chunk.source == "fastapi"]
+    assert index_chunks(
+        client,
+        "fastapi",
+        "heading",
+        source_chunks,
+        FixtureEmbedder(),
+        "fixture-model",
+        sources_file,
+    ) == (2, 0)
+    points, _ = client.scroll("docspilot_fastapi_heading", with_vectors=True, with_payload=True)
+    assert len(points) == 2
     assert len(points[0].vector) == 3  # type: ignore[arg-type]
     assert points[0].payload["url"]  # type: ignore[index]
-    assert index_chunks(client, "fixture", chunks, FixtureEmbedder()) == (0, 3)
+    assert index_chunks(
+        client,
+        "fastapi",
+        "heading",
+        source_chunks,
+        FixtureEmbedder(),
+        "fixture-model",
+        sources_file,
+    ) == (0, 2)
 
 
 def test_ablation_toggles_rewrite_and_rerank_stages() -> None:

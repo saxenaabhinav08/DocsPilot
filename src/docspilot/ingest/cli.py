@@ -23,7 +23,15 @@ def main() -> None:
     client = QdrantClient(path=str(root / ".data" / "qdrant"))
     settings = get_settings()
     embedder = SentenceTransformerEmbedder(settings.embedding_model)
-    changed, unchanged = index_chunks(client, f"docspilot_{args.source}", chunks, embedder)
+    changed, unchanged = index_chunks(
+        client,
+        args.source,
+        args.strategy,
+        chunks,
+        embedder,
+        settings.embedding_model,
+        root / "sources.yaml",
+    )
     print(
         f"source={args.source} documents={len(docs)} strategy={args.strategy} "
         f"chunks={len(chunks)} indexed={changed} unchanged={unchanged}"

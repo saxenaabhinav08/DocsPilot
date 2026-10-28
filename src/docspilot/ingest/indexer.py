@@ -1,12 +1,14 @@
 """Qdrant indexing with content-hash based incremental updates."""
 
 import hashlib
+from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from qdrant_client import QdrantClient, models
 
 from docspilot.ingest.chunkers import fixed_size, heading_aware, recursive_character
 from docspilot.ingest.models import Chunk, Document
+from docspilot.retrieval.collections import collection_name
 from docspilot.retrieval.components import Embedder
 
 
@@ -45,11 +47,17 @@ def make_chunks(
 
 def index_chunks(
     client: QdrantClient,
-    collection: str,
+    source: str,
+    strategy: str,
     chunks: list[Chunk],
     embedder: Embedder,
+    embedding_model: str,
+    sources_file: Path,
 ) -> tuple[int, int]:
     """Upsert changed chunks and remove stale points from the collection."""
+    collection = collection_name(source, strategy, sources_file)
+    if any(chunk.source != source for chunk in chunks):
+        raise ValueError("All chunks indexed into a source collection must have that source name")
     vectors = embedder.encode([chunk.text for chunk in chunks])
     vector_size = len(vectors[0]) if vectors else 384
     if client.collection_exists(collection):
@@ -63,10 +71,15 @@ def index_chunks(
             vectors_config=models.VectorParams(size=vector_size, distance=models.Distance.COSINE),
         )
     existing = {
-        point.id: (point.payload or {}).get("content_hash")
+        point.id: (
+            (point.payload or {}).get("content_hash"),
+            (point.payload or {}).get("embedding_model"),
+        )
         for point in client.scroll(collection, with_payload=True, limit=100000)[0]
     }
-    changed = [chunk for chunk in chunks if existing.get(chunk.id) != chunk.content_hash]
+    changed = [
+        chunk for chunk in chunks if existing.get(chunk.id) != (chunk.content_hash, embedding_model)
+    ]
     stale = set(existing) - {chunk.id for chunk in chunks}
     vectors_by_id = dict(zip((chunk.id for chunk in chunks), vectors, strict=True))
     if changed:
@@ -84,6 +97,7 @@ def index_chunks(
                         "version": chunk.version,
                         "license": chunk.license,
                         "content_hash": chunk.content_hash,
+                        "embedding_model": embedding_model,
                     },
                 )
                 for chunk in changed

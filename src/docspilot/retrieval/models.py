@@ -22,3 +22,5 @@ class RetrievalResult:
     rewritten_query: str
     chunks: list[ScoredChunk]
     timings: dict[str, float]
+    source_counts: dict[str, int] = field(default_factory=dict)
+    skipped_sources: dict[str, str] = field(default_factory=dict)

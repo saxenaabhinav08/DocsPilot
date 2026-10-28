@@ -1,0 +1,386 @@
+"""Offline regressions and behavior tests for multi-source retrieval."""
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from qdrant_client import models
+
+from docspilot import cli
+from docspilot.ingest.indexer import index_chunks
+from docspilot.ingest.models import Chunk
+from docspilot.retrieval.collections import collection_name, configured_sources
+from docspilot.retrieval.multisource import search_sources
+
+EMBEDDING_MODEL = "fixture-model"
+
+
+def write_sources(tmp_path: Path) -> Path:
+    """Create the two-source configuration used by this test module."""
+    path = tmp_path / "sources.yaml"
+    path.write_text("fastapi: {}\npydantic: {}\n", encoding="utf-8")
+    return path
+
+
+class FakeQdrant:
+    """Small offline Qdrant stand-in for CLI and retrieval tests."""
+
+    def __init__(self, indexed_sources: tuple[str, ...] = ("fastapi", "pydantic")) -> None:
+        self.sources_file = Path("sources.yaml")
+        self.dimensions: dict[str, int] = {}
+        self.points = {
+            collection_name(source, "heading", self.sources_file): [self._point(source)]
+            for source in indexed_sources
+        }
+
+    @staticmethod
+    def _point(source: str) -> SimpleNamespace:
+        """Build a point with all required provenance fields."""
+        return SimpleNamespace(
+            id=(
+                "00000000-0000-0000-0000-000000000001"
+                if source == "fastapi"
+                else "00000000-0000-0000-0000-000000000002"
+            ),
+            payload={
+                "text": (
+                    "FastAPI dependency injection uses Depends."
+                    if source == "fastapi"
+                    else "Pydantic validates model fields."
+                ),
+                "source": source,
+                "url": f"https://docs/{source}/topic",
+                "heading_path": [f"{source.title()} Topic"],
+                "version": "1" if source == "fastapi" else "2",
+                "license": "MIT",
+                "content_hash": f"{source}-hash",
+                "embedding_model": EMBEDDING_MODEL,
+            },
+        )
+
+    def collection_exists(self, collection: str) -> bool:
+        """Return whether the named fixture collection exists."""
+        return collection in self.points
+
+    def scroll(self, collection: str, **kwargs: object) -> tuple[list[SimpleNamespace], None]:
+        """Return fixture points for an existing collection."""
+        return self.points[collection], None
+
+    def get_collection(self, collection: str) -> SimpleNamespace:
+        """Return a collection configuration with a one-dimensional vector."""
+        return SimpleNamespace(
+            config=SimpleNamespace(
+                params=SimpleNamespace(
+                    vectors=models.VectorParams(size=1, distance=models.Distance.COSINE)
+                    if collection not in self.dimensions
+                    else models.VectorParams(
+                        size=self.dimensions[collection], distance=models.Distance.COSINE
+                    )
+                )
+            )
+        )
+
+
+class FixtureEmbedder:
+    """Deterministic one-dimensional embedder that requires no model downloads."""
+
+    def encode(self, texts: list[str]) -> list[list[float]]:
+        """Return a unit vector per input text."""
+        return [[1.0] for _ in texts]
+
+
+class FixtureReranker:
+    """Return deterministic rerank scores for fixture documents."""
+
+    def score(self, query: str, documents: list[str]) -> list[float]:
+        """Score each fixture document equally."""
+        return [1.0 for _ in documents]
+
+
+def test_default_search_returns_both_sources_and_all_provenance(tmp_path: Path) -> None:
+    """Default multi-source search preserves source-specific chunk metadata."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+
+    result = search_sources(
+        client,
+        "validation",
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        embedder=FixtureEmbedder(),
+        top_k=5,
+    )
+
+    assert {item.chunk.source for item in result.chunks} == {"fastapi", "pydantic"}
+    assert result.source_counts == {"fastapi": 1, "pydantic": 1}
+    provenance = {item.chunk.source: item.chunk for item in result.chunks}
+    assert (
+        provenance["fastapi"].url,
+        provenance["fastapi"].heading_path,
+        provenance["fastapi"].version,
+        provenance["fastapi"].license,
+    ) == ("https://docs/fastapi/topic", ("Fastapi Topic",), "1", "MIT")
+    assert (
+        provenance["pydantic"].url,
+        provenance["pydantic"].heading_path,
+        provenance["pydantic"].version,
+        provenance["pydantic"].license,
+    ) == ("https://docs/pydantic/topic", ("Pydantic Topic",), "2", "MIT")
+
+
+def test_source_filter_only_returns_requested_source(tmp_path: Path) -> None:
+    """The source selection argument narrows results to the requested corpus."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+
+    result = search_sources(
+        client,
+        "dependency",
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        sources=("fastapi",),
+        embedder=FixtureEmbedder(),
+    )
+
+    assert {item.chunk.source for item in result.chunks} == {"fastapi"}
+    assert result.source_counts == {"fastapi": 1}
+
+
+def test_cli_source_option_returns_only_requested_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Repeatable CLI source selection is passed through to shared retrieval."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    monkeypatch.setattr(cli, "QdrantClient", lambda **kwargs: client)
+    monkeypatch.setattr(cli, "_repository_root", lambda: tmp_path)
+    monkeypatch.setattr(cli, "SentenceTransformerEmbedder", lambda _: FixtureEmbedder())
+    monkeypatch.setattr(cli, "get_settings", lambda: settings())
+    monkeypatch.setattr(sys, "argv", ["docspilot", "search", "query", "--source", "fastapi"])
+
+    cli.main()
+
+    output = capsys.readouterr().out
+    assert output.startswith("Sources: searched fastapi (1 chunks); skipped none")
+    assert "source=pydantic" not in output
+
+
+@pytest.mark.parametrize("mode", ["dense", "bm25", "hybrid"])
+def test_dense_bm25_and_hybrid_search_across_sources(mode: str, tmp_path: Path) -> None:
+    """Each retrieval mode searches both configured collections."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    result = search_sources(
+        client,
+        "validation",
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        embedder=FixtureEmbedder() if mode != "bm25" else None,
+        dense_enabled=mode != "bm25",
+        bm25_enabled=mode != "dense",
+        hybrid_enabled=mode == "hybrid",
+        top_k=5,
+    )
+
+    assert {item.chunk.source for item in result.chunks} == {"fastapi", "pydantic"}
+
+
+def test_missing_and_empty_collections_are_reported_and_skipped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI reports unavailable collections and does not count them as searched."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant(indexed_sources=("fastapi",))
+    client.sources_file = sources_file
+    empty_collection = collection_name("pydantic", "heading", sources_file)
+    client.points[empty_collection] = []
+    monkeypatch.setattr(cli, "QdrantClient", lambda **kwargs: client)
+    monkeypatch.setattr(cli, "_repository_root", lambda: tmp_path)
+    monkeypatch.setattr(cli, "SentenceTransformerEmbedder", lambda _: FixtureEmbedder())
+    monkeypatch.setattr(cli, "get_settings", lambda: settings())
+    monkeypatch.setattr(sys, "argv", ["docspilot", "search", "query"])
+
+    cli.main()
+
+    output = capsys.readouterr().out
+    assert output.startswith("Sources: searched fastapi (1 chunks); skipped pydantic:")
+    assert "collection 'docspilot_pydantic_heading' is empty" in output
+    assert "Warning: source 'pydantic' skipped" in output
+    assert "searched pydantic" not in output
+
+    client.points.pop(empty_collection)
+    cli.main()
+    output = capsys.readouterr().out
+    assert "collection 'docspilot_pydantic_heading' is missing" in output
+
+
+def test_no_searchable_source_exits_nonzero_with_ingest_action(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """All missing or empty source indexes produce an actionable nonzero CLI exit."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant(indexed_sources=())
+    client.sources_file = sources_file
+    monkeypatch.setattr(cli, "QdrantClient", lambda **kwargs: client)
+    monkeypatch.setattr(cli, "_repository_root", lambda: tmp_path)
+    monkeypatch.setattr(cli, "SentenceTransformerEmbedder", lambda _: FixtureEmbedder())
+    monkeypatch.setattr(cli, "get_settings", lambda: settings())
+    monkeypatch.setattr(sys, "argv", ["docspilot", "search", "query"])
+
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+
+    assert error.value.code == 1
+    output = capsys.readouterr()
+    assert output.out.startswith("Sources: searched none;")
+    assert "Run: make ingest SOURCE=fastapi STRATEGY=heading" in output.err
+
+
+def test_unknown_source_errors_with_valid_names(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unknown --source values fail with the configured source names listed."""
+    monkeypatch.setattr(cli, "get_settings", lambda: settings())
+    monkeypatch.setattr(sys, "argv", ["docspilot", "search", "query", "--source", "typo"])
+
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+
+    assert error.value.code == 2
+    assert "valid sources: fastapi, pydantic" in capsys.readouterr().err
+
+
+class IndexerClient:
+    """Minimal recording client proving the indexer uses the shared name helper."""
+
+    def __init__(self) -> None:
+        self.collection: str | None = None
+        self.created = False
+
+    def collection_exists(self, collection: str) -> bool:
+        """Return whether the indexer has created its expected collection."""
+        return self.created and collection == self.collection
+
+    def create_collection(self, collection: str, **kwargs: object) -> None:
+        """Record the collection name supplied by the indexer."""
+        self.collection = collection
+        self.created = True
+
+    def scroll(self, collection: str, **kwargs: object) -> tuple[list[object], None]:
+        """Return an empty collection before the upsert."""
+        return [], None
+
+    def get_collection(self, collection: str) -> SimpleNamespace:
+        """Return a compatible existing vector dimension."""
+        return SimpleNamespace(
+            config=SimpleNamespace(
+                params=SimpleNamespace(
+                    vectors=models.VectorParams(size=1, distance=models.Distance.COSINE)
+                )
+            )
+        )
+
+    def upsert(self, collection: str, **kwargs: object) -> None:
+        """Record the collection name supplied for upsert."""
+        self.collection = collection
+
+    def delete(self, collection: str, **kwargs: object) -> None:
+        """Accept stale point cleanup calls."""
+
+
+def test_indexer_and_retrieval_share_collection_names_for_every_source(tmp_path: Path) -> None:
+    """Every source collection indexed is named by the shared retrieval helper."""
+    sources_file = write_sources(tmp_path)
+    for source in configured_sources(sources_file):
+        client = IndexerClient()
+        chunk = Chunk(
+            id=f"00000000-0000-0000-0000-00000000000{1 if source == 'fastapi' else 2}",
+            text="fixture text",
+            source=source,
+            url=f"https://docs/{source}",
+            heading_path=("Fixture",),
+            version="1",
+            license="MIT",
+            content_hash=f"{source}-hash",
+        )
+        index_chunks(
+            client, source, "heading", [chunk], FixtureEmbedder(), EMBEDDING_MODEL, sources_file
+        )
+        assert client.collection == collection_name(source, "heading", sources_file)
+
+
+def test_incompatible_source_dimensions_fail_clearly(tmp_path: Path) -> None:
+    """Search refuses to combine independently indexed vector dimensions."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    client.dimensions[collection_name("pydantic", "heading", sources_file)] = 2
+
+    with pytest.raises(ValueError, match="incompatible embedding dimensions"):
+        search_sources(
+            client,
+            "query",
+            sources_file,
+            strategy="heading",
+            embedding_model=EMBEDDING_MODEL,
+            embedder=FixtureEmbedder(),
+        )
+
+
+def test_embedding_model_mismatch_requires_reindex(tmp_path: Path) -> None:
+    """Search refuses a source indexed using a different configured model."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    pydantic_collection = collection_name("pydantic", "heading", sources_file)
+    client.points[pydantic_collection][0].payload["embedding_model"] = "other-model"
+
+    with pytest.raises(ValueError, match="expected 'fixture-model'.*Reindex"):
+        search_sources(
+            client,
+            "query",
+            sources_file,
+            strategy="heading",
+            embedding_model=EMBEDDING_MODEL,
+            embedder=FixtureEmbedder(),
+        )
+
+
+def test_chunk_ids_include_source_and_do_not_collide() -> None:
+    """Chunk IDs differ for otherwise identical content from different sources."""
+    from docspilot.ingest.indexer import make_chunks
+    from docspilot.ingest.models import Document
+
+    documents = [
+        Document(source, "https://same/url", "1", "MIT", "Title", "# Same\nSame text")
+        for source in ("fastapi", "pydantic")
+    ]
+
+    chunks = make_chunks(documents, "heading")
+
+    assert len(chunks) == 2
+    assert chunks[0].id != chunks[1].id
+
+
+def settings() -> SimpleNamespace:
+    """Provide small local search settings for CLI tests."""
+    return SimpleNamespace(
+        embedding_model=EMBEDDING_MODEL,
+        reranker_model="fixture-reranker",
+        retrieval_strategy="heading",
+        retrieval_dense_enabled=True,
+        retrieval_bm25_enabled=True,
+        retrieval_hybrid_enabled=True,
+        retrieval_rerank_enabled=False,
+        retrieval_query_rewrite_enabled=False,
+        retrieval_candidate_k=5,
+        retrieval_top_k=5,
+    )
