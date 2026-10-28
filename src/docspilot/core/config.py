@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     host: str = "0.0.0.0"
     port: int = 8000
-    qdrant_url: str = "http://localhost:6333"
+    qdrant_url: str | None = None
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     reranker_model: str = "BAAI/bge-reranker-base"
     retrieval_strategy: str = "heading"

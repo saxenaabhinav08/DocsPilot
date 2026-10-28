@@ -4,9 +4,8 @@ import argparse
 import sys
 from pathlib import Path
 
-from qdrant_client import QdrantClient
-
 from docspilot.core.config import get_settings
+from docspilot.core.qdrant import create_qdrant_client
 from docspilot.retrieval.collections import STRATEGIES, resolve_sources
 from docspilot.retrieval.components import (
     BasicQueryRewriter,
@@ -27,7 +26,7 @@ def _search(query: str, root: Path, sources: list[str] | None, strategy: str) ->
     selected_sources = resolve_sources(
         tuple(sources) if sources is not None else None, root / "sources.yaml"
     )
-    client = QdrantClient(path=str(root / ".data" / "qdrant"))
+    client = create_qdrant_client(settings, root / ".data" / "qdrant")
     embedder = (
         SentenceTransformerEmbedder(settings.embedding_model)
         if settings.retrieval_dense_enabled

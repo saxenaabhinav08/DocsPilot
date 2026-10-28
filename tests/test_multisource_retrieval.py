@@ -8,10 +8,13 @@ import pytest
 from qdrant_client import models
 
 from docspilot import cli
+from docspilot.core import qdrant as qdrant_module
+from docspilot.core.config import Settings
 from docspilot.ingest.indexer import index_chunks
 from docspilot.ingest.models import Chunk
+from docspilot.retrieval import multisource
 from docspilot.retrieval.collections import collection_name, configured_sources
-from docspilot.retrieval.multisource import search_sources
+from docspilot.retrieval.multisource import MultiSourceRetrievalService, search_sources
 
 EMBEDDING_MODEL = "fixture-model"
 
@@ -29,6 +32,7 @@ class FakeQdrant:
     def __init__(self, indexed_sources: tuple[str, ...] = ("fastapi", "pydantic")) -> None:
         self.sources_file = Path("sources.yaml")
         self.dimensions: dict[str, int] = {}
+        self.named_vectors: set[str] = set()
         self.points = {
             collection_name(source, "heading", self.sources_file): [self._point(source)]
             for source in indexed_sources
@@ -69,24 +73,40 @@ class FakeQdrant:
 
     def get_collection(self, collection: str) -> SimpleNamespace:
         """Return a collection configuration with a one-dimensional vector."""
-        return SimpleNamespace(
-            config=SimpleNamespace(
-                params=SimpleNamespace(
-                    vectors=models.VectorParams(size=1, distance=models.Distance.COSINE)
-                    if collection not in self.dimensions
-                    else models.VectorParams(
-                        size=self.dimensions[collection], distance=models.Distance.COSINE
-                    )
-                )
+        vectors = (
+            {"dense": models.VectorParams(size=1, distance=models.Distance.COSINE)}
+            if collection in self.named_vectors
+            else models.VectorParams(
+                size=self.dimensions.get(collection, 1), distance=models.Distance.COSINE
             )
+        )
+        return SimpleNamespace(config=SimpleNamespace(params=SimpleNamespace(vectors=vectors)))
+
+    def query_points(self, collection_name: str, **kwargs: object) -> SimpleNamespace:
+        """Return deterministic dense results in fixture order."""
+        points = self.points[collection_name]
+        return SimpleNamespace(
+            points=[
+                SimpleNamespace(id=point.id, score=1.0 / (rank + 1))
+                for rank, point in enumerate(points)
+            ]
         )
 
 
 class FixtureEmbedder:
     """Deterministic one-dimensional embedder that requires no model downloads."""
 
+    def __init__(self) -> None:
+        self.encoded_texts: list[list[str]] = []
+
+    @property
+    def dimension(self) -> int:
+        """Return the fixture vector dimension without encoding text."""
+        return 1
+
     def encode(self, texts: list[str]) -> list[list[float]]:
         """Return a unit vector per input text."""
+        self.encoded_texts.append(texts)
         return [[1.0] for _ in texts]
 
 
@@ -158,7 +178,7 @@ def test_cli_source_option_returns_only_requested_source(
     sources_file = write_sources(tmp_path)
     client = FakeQdrant()
     client.sources_file = sources_file
-    monkeypatch.setattr(cli, "QdrantClient", lambda **kwargs: client)
+    monkeypatch.setattr(cli, "create_qdrant_client", lambda settings, path: client)
     monkeypatch.setattr(cli, "_repository_root", lambda: tmp_path)
     monkeypatch.setattr(cli, "SentenceTransformerEmbedder", lambda _: FixtureEmbedder())
     monkeypatch.setattr(cli, "get_settings", lambda: settings())
@@ -202,7 +222,7 @@ def test_missing_and_empty_collections_are_reported_and_skipped(
     client.sources_file = sources_file
     empty_collection = collection_name("pydantic", "heading", sources_file)
     client.points[empty_collection] = []
-    monkeypatch.setattr(cli, "QdrantClient", lambda **kwargs: client)
+    monkeypatch.setattr(cli, "create_qdrant_client", lambda settings, path: client)
     monkeypatch.setattr(cli, "_repository_root", lambda: tmp_path)
     monkeypatch.setattr(cli, "SentenceTransformerEmbedder", lambda _: FixtureEmbedder())
     monkeypatch.setattr(cli, "get_settings", lambda: settings())
@@ -229,7 +249,7 @@ def test_no_searchable_source_exits_nonzero_with_ingest_action(
     sources_file = write_sources(tmp_path)
     client = FakeQdrant(indexed_sources=())
     client.sources_file = sources_file
-    monkeypatch.setattr(cli, "QdrantClient", lambda **kwargs: client)
+    monkeypatch.setattr(cli, "create_qdrant_client", lambda settings, path: client)
     monkeypatch.setattr(cli, "_repository_root", lambda: tmp_path)
     monkeypatch.setattr(cli, "SentenceTransformerEmbedder", lambda _: FixtureEmbedder())
     monkeypatch.setattr(cli, "get_settings", lambda: settings())
@@ -317,6 +337,120 @@ def test_indexer_and_retrieval_share_collection_names_for_every_source(tmp_path:
         assert client.collection == collection_name(source, "heading", sources_file)
 
 
+def test_corpus_is_not_embedded_at_service_start_or_query_time(tmp_path: Path) -> None:
+    """Only the query is encoded; stored document vectors supply dense rankings."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    embedder = FixtureEmbedder()
+    service = MultiSourceRetrievalService(
+        client,
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        embedder=embedder,
+    )
+
+    assert embedder.encoded_texts == []
+    service.search("first query")
+    service.search("second query")
+
+    assert embedder.encoded_texts == [["first query"], ["second query"]]
+
+
+def test_embedder_factory_loads_once_on_first_dense_query(tmp_path: Path) -> None:
+    """The API can defer model loading until its first dense query and then reuse it."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    created: list[FixtureEmbedder] = []
+
+    def make_embedder() -> FixtureEmbedder:
+        embedder = FixtureEmbedder()
+        created.append(embedder)
+        return embedder
+
+    service = MultiSourceRetrievalService(
+        client,
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        embedder_factory=make_embedder,
+    )
+
+    assert created == []
+    service.search("first")
+    service.search("second")
+
+    assert len(created) == 1
+    assert created[0].encoded_texts == [["first"], ["second"]]
+
+
+def test_bm25_is_built_once_per_service_and_reused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Repeated searches reuse the service's per-source BM25 indexes."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    original_bm25 = multisource.BM25Okapi
+    build_calls = 0
+
+    def count_builds(corpus: list[list[str]]) -> object:
+        nonlocal build_calls
+        build_calls += 1
+        return original_bm25(corpus)
+
+    monkeypatch.setattr(multisource, "BM25Okapi", count_builds)
+    service = MultiSourceRetrievalService(
+        client,
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        embedder=FixtureEmbedder(),
+    )
+
+    assert build_calls == 2
+    service.search("validation")
+    service.search("dependency")
+
+    assert build_calls == 2
+
+
+def test_shared_qdrant_client_uses_server_when_url_is_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A configured URL selects Qdrant server mode."""
+    calls: list[dict[str, object]] = []
+
+    def fake_client(**kwargs: object) -> object:
+        calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(qdrant_module, "QdrantClient", fake_client)
+
+    qdrant_module.create_qdrant_client(
+        Settings(qdrant_url="http://qdrant:6333"), Path(".data/qdrant")
+    )
+
+    assert calls == [{"url": "http://qdrant:6333"}]
+
+
+def test_shared_qdrant_client_uses_embedded_path_when_url_is_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unset or blank URL selects embedded storage."""
+    calls: list[dict[str, object]] = []
+
+    def fake_client(**kwargs: object) -> object:
+        calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(qdrant_module, "QdrantClient", fake_client)
+    qdrant_module.create_qdrant_client(Settings(qdrant_url=None), Path(".data/qdrant"))
+    qdrant_module.create_qdrant_client(Settings(qdrant_url="  "), Path("local-qdrant"))
+
+    assert calls == [{"path": str(Path(".data/qdrant"))}, {"path": str(Path("local-qdrant"))}]
+
+
 def test_incompatible_source_dimensions_fail_clearly(tmp_path: Path) -> None:
     """Search refuses to combine independently indexed vector dimensions."""
     sources_file = write_sources(tmp_path)
@@ -324,7 +458,7 @@ def test_incompatible_source_dimensions_fail_clearly(tmp_path: Path) -> None:
     client.sources_file = sources_file
     client.dimensions[collection_name("pydantic", "heading", sources_file)] = 2
 
-    with pytest.raises(ValueError, match="incompatible embedding dimensions"):
+    with pytest.raises(ValueError, match="incompatible vector dimensions"):
         search_sources(
             client,
             "query",
@@ -347,6 +481,23 @@ def test_embedding_model_mismatch_requires_reindex(tmp_path: Path) -> None:
         search_sources(
             client,
             "query",
+            sources_file,
+            strategy="heading",
+            embedding_model=EMBEDDING_MODEL,
+            embedder=FixtureEmbedder(),
+        )
+
+
+def test_named_vector_collection_fails_with_reindex_message(tmp_path: Path) -> None:
+    """Named vectors are rejected because retrieval queries the default unnamed vector."""
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    client.named_vectors.add(collection_name("pydantic", "heading", sources_file))
+
+    with pytest.raises(ValueError, match="named vectors.*Reindex"):
+        MultiSourceRetrievalService(
+            client,
             sources_file,
             strategy="heading",
             embedding_model=EMBEDDING_MODEL,

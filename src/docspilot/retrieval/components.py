@@ -8,6 +8,10 @@ from typing import Any, Protocol, cast
 class Embedder(Protocol):
     """Encode text into dense vectors."""
 
+    @property
+    def dimension(self) -> int:
+        """Return the embedding vector dimension without encoding a corpus."""
+
     def encode(self, texts: Sequence[str]) -> list[list[float]]:
         """Return one vector per input text."""
 
@@ -32,6 +36,10 @@ class SentenceTransformerEmbedder:
     def __init__(self, model_name: str) -> None:
         library: Any = import_module("sentence_transformers")
         self._model: Any = library.SentenceTransformer(model_name)
+        dimension = self._model.get_sentence_embedding_dimension()
+        if dimension is None:
+            raise ValueError(f"Embedding model {model_name!r} does not expose its vector dimension")
+        self.dimension = int(dimension)
 
     def encode(self, texts: Sequence[str]) -> list[list[float]]:
         """Encode texts with normalized vectors suitable for cosine search."""
