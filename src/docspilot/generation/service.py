@@ -206,6 +206,16 @@ async def answer_events(
     generate_seconds = time.perf_counter() - started
     full_text = "".join(response_parts)
     if sentinel_seen or full_text.strip() == INSUFFICIENT_CONTEXT_SENTINEL:
+        logger.info(
+            "generation_sentinel_refusal",
+            extra={
+                "sentinel_seen": sentinel_seen,
+                "generated_chars": len(full_text),
+                "response_is_sentinel": (full_text.strip() == INSUFFICIENT_CONTEXT_SENTINEL),
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+            },
+        )
         yield sse_event("refusal", {"message": "I couldn't find this in the docs."})
         yield sse_event(
             "usage",
@@ -228,10 +238,23 @@ async def answer_events(
 
     validated = validate_answer(full_text, context)
     if validated.refused:
+        logger.info(
+            "generation_answer_refused flags=%s generated_chars=%s "
+            "valid_context_citations=%s generated_citation_numbers=%s",
+            list(validated.flags),
+            len(full_text),
+            len(context.citations),
+            re.findall(r"\[(\d+)\]", full_text),
+        )
         yield sse_event("refusal", {"message": "I couldn't find this in the docs."})
     else:
         yield sse_event("final", _final_payload(validated))
-    usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}
+    usage = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "thoughts_tokens": thoughts_tokens,
+        "total_tokens": total_tokens,
+    }
     if not cache_hit and generated_any:
         cache.put(cache_key, full_text, usage)
     yield sse_event(

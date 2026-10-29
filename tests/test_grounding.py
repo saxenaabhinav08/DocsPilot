@@ -107,3 +107,23 @@ def test_code_blocks_are_exempt_from_uncited_claim_flags() -> None:
     context = build_context(retrieval_result(chunk()), 1000)
     answer = validate_answer("Example [1]:\n```python\nvalue = 3\n```", context)
     assert "uncited_factual_claim" not in answer.flags
+
+
+def test_incomplete_answer_is_flagged() -> None:
+    """An unfinished final clause is flagged rather than treated as complete."""
+    context = build_context(retrieval_result(chunk()), 1000)
+
+    answer = validate_answer("FastAPI is a web framework used to build [1]", context)
+
+    assert not answer.refused
+    assert "incomplete_answer" in answer.flags
+
+
+def test_complete_concise_answer_is_not_flagged() -> None:
+    """A concise, properly terminated answer remains valid."""
+    context = build_context(retrieval_result(chunk()), 1000)
+
+    answer = validate_answer("FastAPI is a web framework [1].", context)
+
+    assert not answer.refused
+    assert "incomplete_answer" not in answer.flags
