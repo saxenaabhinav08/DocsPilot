@@ -22,6 +22,7 @@ class GenerationRequest:
     model: str
     temperature: float
     max_output_tokens: int
+    thinking_config: dict[str, str | int] | None = None
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,35 @@ class ProviderChunk:
     text: str
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    thoughts_tokens: int = 0
+    total_tokens: int = 0
+
+
+class GenerationTruncationError(RuntimeError):
+    """Provider stopped at its output cap before finishing the answer."""
+
+    def __init__(
+        self,
+        *,
+        finish_reason: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        thoughts_tokens: int,
+        total_tokens: int,
+        text_chars: int,
+    ) -> None:
+        """Preserve safe completion diagnostics without retaining response text."""
+        self.finish_reason = finish_reason
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+        self.thoughts_tokens = thoughts_tokens
+        self.total_tokens = total_tokens
+        self.text_chars = text_chars
+        super().__init__(
+            f"Gemini generation truncated (finishReason={finish_reason}, "
+            f"text_chars={text_chars}, thoughtsTokenCount={thoughts_tokens}, "
+            "maxOutputTokens was reached); increase output capacity or lower thinking."
+        )
 
 
 class Generator(Protocol):
@@ -38,6 +68,7 @@ class Generator(Protocol):
 
     provider: str
     model: str
+    thinking_config: dict[str, str | int] | None
 
     def stream(self, request: GenerationRequest) -> AsyncIterator[ProviderChunk]:
         """Stream completion fragments for one request."""
@@ -88,6 +119,7 @@ class GenerationCache:
                 "model": request.model,
                 "temperature": request.temperature,
                 "max_output_tokens": request.max_output_tokens,
+                "thinking_config": request.thinking_config,
                 "system": request.system,
                 "prompt": request.prompt,
             },
@@ -131,6 +163,7 @@ class HttpGenerator:
         max_retries: int,
         limiter: RateLimiter | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        thinking_config: dict[str, str | int] | None = None,
     ) -> None:
         """Configure an HTTP provider without making a network request."""
         if not api_key:
@@ -143,19 +176,23 @@ class HttpGenerator:
         self.timeout = timeout
         self.max_retries = max_retries
         self.transport = transport
+        self.thinking_config = thinking_config
 
     async def stream(self, request: GenerationRequest) -> AsyncIterator[ProviderChunk]:
         """Stream provider text and usage, retrying rate limits before output begins."""
         if self.provider == "gemini":
             url = f"{self.endpoint}/models/{self.model}:streamGenerateContent?alt=sse"
             headers = {"x-goog-api-key": self.api_key}
+            generation_config: dict[str, object] = {
+                "temperature": request.temperature,
+                "maxOutputTokens": request.max_output_tokens,
+            }
+            if request.thinking_config is not None:
+                generation_config["thinkingConfig"] = dict(request.thinking_config)
             body: dict[str, object] = {
                 "systemInstruction": {"parts": [{"text": request.system}]},
                 "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
-                "generationConfig": {
-                    "temperature": request.temperature,
-                    "max_output_tokens": request.max_output_tokens,
-                },
+                "generationConfig": generation_config,
             }
         else:
             url = f"{self.endpoint}/chat/completions"
@@ -171,6 +208,9 @@ class HttpGenerator:
                 "stream": True,
                 "stream_options": {"include_usage": True},
             }
+        last_finish_reason: str | None = None
+        last_usage: dict[str, object] = {}
+        total_text_chars = 0
         for attempt in range(self.max_retries + 1):
             await self.limiter.acquire()
             try:
@@ -193,22 +233,47 @@ class HttpGenerator:
                                 break
                             parsed = json.loads(payload)
                             if self.provider == "gemini":
-                                candidates = parsed.get("candidates", [])
-                                text = (
-                                    "".join(
-                                        part.get("text", "")
-                                        for part in candidates[0]
-                                        .get("content", {})
-                                        .get("parts", [])
-                                    )
-                                    if candidates
-                                    else ""
+                                candidates = parsed.get("candidates") or []
+                                candidate = candidates[-1] if candidates else {}
+                                if candidate.get("finishReason") is not None:
+                                    last_finish_reason = str(candidate["finishReason"])
+                                metadata = parsed.get("usageMetadata")
+                                if isinstance(metadata, dict):
+                                    last_usage = metadata
+                                content = candidate.get("content")
+                                parts = content.get("parts") if isinstance(content, dict) else None
+                                visible_parts = [
+                                    part
+                                    for part in (parts if isinstance(parts, list) else [])
+                                    if isinstance(part, dict) and not part.get("thought", False)
+                                ]
+                                text = "".join(
+                                    part.get("text", "")
+                                    for part in visible_parts
+                                    if isinstance(part.get("text", ""), str)
                                 )
-                                metadata = parsed.get("usageMetadata", {})
+                                total_text_chars += len(text)
+                                metadata = last_usage
+                                if candidate.get("finishReason") or not text:
+                                    import logging
+
+                                    logging.getLogger(__name__).info(
+                                        "gemini_stream_diagnostic finish_reason=%s "
+                                        "text_chars=%s prompt_tokens=%s completion_tokens=%s "
+                                        "thoughts_tokens=%s total_tokens=%s",
+                                        candidate.get("finishReason"),
+                                        len(text),
+                                        _usage_int(metadata, "promptTokenCount"),
+                                        _usage_int(metadata, "candidatesTokenCount"),
+                                        _usage_int(metadata, "thoughtsTokenCount"),
+                                        _usage_int(metadata, "totalTokenCount"),
+                                    )
                                 chunk = ProviderChunk(
                                     text,
-                                    int(metadata.get("promptTokenCount", 0)),
-                                    int(metadata.get("candidatesTokenCount", 0)),
+                                    _usage_int(metadata, "promptTokenCount"),
+                                    _usage_int(metadata, "candidatesTokenCount"),
+                                    _usage_int(metadata, "thoughtsTokenCount"),
+                                    _usage_int(metadata, "totalTokenCount"),
                                 )
                             else:
                                 choices = parsed.get("choices", [])
@@ -219,12 +284,65 @@ class HttpGenerator:
                                     int(usage.get("prompt_tokens", 0)),
                                     int(usage.get("completion_tokens", 0)),
                                 )
-                            if chunk.text or chunk.prompt_tokens or chunk.completion_tokens:
+                            if (
+                                chunk.text
+                                or chunk.prompt_tokens
+                                or chunk.completion_tokens
+                                or chunk.thoughts_tokens
+                                or chunk.total_tokens
+                            ):
                                 yield chunk
-                        return
+                if self.provider == "gemini" and last_finish_reason == "MAX_TOKENS":
+                    raise GenerationTruncationError(
+                        finish_reason=last_finish_reason,
+                        prompt_tokens=_usage_int(last_usage, "promptTokenCount"),
+                        completion_tokens=_usage_int(last_usage, "candidatesTokenCount"),
+                        thoughts_tokens=_usage_int(last_usage, "thoughtsTokenCount"),
+                        total_tokens=_usage_int(last_usage, "totalTokenCount"),
+                        text_chars=total_text_chars,
+                    )
+                return
             except httpx.HTTPStatusError:
                 raise
             except (httpx.TimeoutException, httpx.TransportError):
                 if attempt >= self.max_retries:
                     raise
                 await asyncio.sleep(min(2**attempt, 8))
+
+
+def _usage_int(metadata: dict[str, object], key: str) -> int:
+    """Read a non-negative integer usage field defensively from provider JSON."""
+    value = metadata.get(key)
+    return value if isinstance(value, int) and value >= 0 else 0
+
+
+def gemini_thinking_config(
+    model: str, *, thinking_level: str, thinking_budget: int | None
+) -> dict[str, str | int]:
+    """Choose exactly one model-supported Gemini thinking control."""
+    normalized_model = model.lower()
+    if normalized_model.startswith("gemini-2.5-"):
+        if thinking_budget is None:
+            thinking_budget = 128 if "-pro" in normalized_model else 0
+        if "-pro" in normalized_model:
+            if thinking_budget != -1 and not 128 <= thinking_budget <= 32768:
+                raise ValueError(
+                    "Gemini 2.5 Pro thinking budget must be -1 or between 128 and 32768"
+                )
+        elif "flash-lite" in normalized_model:
+            if thinking_budget not in {-1, 0} and thinking_budget < 512:
+                raise ValueError("Gemini 2.5 Flash-Lite budget must be 0, -1, or at least 512")
+        elif thinking_budget != -1 and not 0 <= thinking_budget <= 24576:
+            raise ValueError("Gemini 2.5 Flash thinking budget must be -1 or between 0 and 24576")
+        return {"thinkingBudget": thinking_budget}
+
+    allowed_levels = {"low", "medium", "high"}
+    if normalized_model.startswith(("gemini-3.6-", "gemini-3.5-", "gemini-3-flash")):
+        allowed_levels.add("minimal")
+    selected_level = thinking_level
+    if selected_level == "minimal" and selected_level not in allowed_levels:
+        selected_level = "low"
+    if selected_level not in allowed_levels:
+        choices = ", ".join(sorted(allowed_levels))
+        raise ValueError(f"Model {model!r} supports Gemini thinking levels: {choices}")
+    return {"thinkingLevel": selected_level}

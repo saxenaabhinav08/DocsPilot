@@ -19,6 +19,7 @@ from docspilot.generation.grounding import (
 from docspilot.generation.providers import (
     GenerationCache,
     GenerationRequest,
+    GenerationTruncationError,
     Generator,
     ProviderChunk,
 )
@@ -68,6 +69,8 @@ async def answer_events(
     response_parts: list[str] = []
     prompt_tokens = 0
     completion_tokens = 0
+    thoughts_tokens = 0
+    total_tokens = 0
     pending = ""
     unvalidated_prefix = ""
     sentinel_seen = False
@@ -78,7 +81,12 @@ async def answer_events(
     cached_attempt: tuple[Generator, str, tuple[str, dict[str, int]]] | None = None
     for candidate in attempts:
         candidate_request = GenerationRequest(
-            prompt, system, candidate.model, temperature, max_output_tokens
+            prompt,
+            system,
+            candidate.model,
+            temperature,
+            max_output_tokens,
+            candidate.thinking_config,
         )
         candidate_key = cache.key(candidate.provider, candidate_request)
         candidate_response = cache.get(candidate_key)
@@ -91,7 +99,14 @@ async def answer_events(
     cache_key = ""
     for attempt_index, candidate in enumerate(attempts):
         generator = candidate
-        request = GenerationRequest(prompt, system, candidate.model, temperature, max_output_tokens)
+        request = GenerationRequest(
+            prompt,
+            system,
+            candidate.model,
+            temperature,
+            max_output_tokens,
+            candidate.thinking_config,
+        )
         cache_key = cache.key(candidate.provider, request)
         cached = (
             cached_attempt[2]
@@ -107,6 +122,8 @@ async def answer_events(
             async for chunk in chunks:
                 prompt_tokens = max(prompt_tokens, chunk.prompt_tokens)
                 completion_tokens = max(completion_tokens, chunk.completion_tokens)
+                thoughts_tokens = max(thoughts_tokens, chunk.thoughts_tokens)
+                total_tokens = max(total_tokens, chunk.total_tokens)
                 if not chunk.text:
                     continue
                 generated_any = True
@@ -145,6 +162,22 @@ async def answer_events(
                         yield sse_event("token", {"text": unvalidated_prefix})
             break
         except Exception as error:
+            if isinstance(error, GenerationTruncationError):
+                logger.warning(
+                    "generation_truncated",
+                    extra={
+                        "provider": candidate.provider,
+                        "model": candidate.model,
+                        "finish_reason": error.finish_reason,
+                        "text_chars": error.text_chars,
+                        "prompt_tokens": error.prompt_tokens,
+                        "completion_tokens": error.completion_tokens,
+                        "thoughts_tokens": error.thoughts_tokens,
+                        "total_tokens": error.total_tokens,
+                    },
+                )
+                yield sse_event("error", {"message": str(error)})
+                return
             if not generated_any and attempt_index + 1 < len(attempts):
                 logger.warning(
                     "generation_provider_failed_before_output",
@@ -186,6 +219,8 @@ async def answer_events(
                 retrieval,
                 cache_hit,
                 token_prices,
+                thoughts_tokens,
+                total_tokens,
             ),
         )
         yield sse_event("done", {})
@@ -211,6 +246,8 @@ async def answer_events(
             retrieval,
             cache_hit,
             token_prices,
+            thoughts_tokens,
+            total_tokens,
         ),
     )
     yield sse_event("done", {})
@@ -269,6 +306,8 @@ def _usage_payload(
     retrieval: RetrievalResult,
     cache_hit: bool = False,
     token_prices: dict[str, tuple[float, float]] | None = None,
+    thoughts_tokens: int = 0,
+    total_tokens: int = 0,
 ) -> dict[str, Any]:
     """Include provider usage, measured latency, and uncalibrated score telemetry."""
     top = retrieval.chunks[0].stage_scores if retrieval.chunks else {}
@@ -277,6 +316,8 @@ def _usage_payload(
         "model": generator.model,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
+        "thoughts_tokens": thoughts_tokens,
+        "total_tokens": total_tokens,
         "retrieval_ms": retrieval_seconds * 1000,
         "generate_ms": generate_seconds * 1000,
         "ttft_ms": None if ttft_seconds is None else ttft_seconds * 1000,
@@ -287,7 +328,7 @@ def _usage_payload(
     if token_prices is not None and generator.provider in token_prices:
         input_price, output_price = token_prices[generator.provider]
         usage["notional_cost_usd"] = (
-            prompt_tokens * input_price + completion_tokens * output_price
+            prompt_tokens * input_price + (completion_tokens + thoughts_tokens) * output_price
         ) / 1_000_000
     logger.info(
         "ask_complete",
@@ -303,5 +344,7 @@ async def _replay(response: str, usage: dict[str, int]) -> AsyncIterator[Provide
             response[offset : offset + 24],
             int(usage.get("prompt_tokens", 0)) if offset == 0 else 0,
             int(usage.get("completion_tokens", 0)) if offset == 0 else 0,
+            int(usage.get("thoughts_tokens", 0)) if offset == 0 else 0,
+            int(usage.get("total_tokens", 0)) if offset == 0 else 0,
         )
         await asyncio.sleep(0)

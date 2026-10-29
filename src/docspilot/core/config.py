@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     generation_groq_fallback_enabled: bool = False
     generation_gemini_model: str = "gemini-3.8-flash"
     generation_gemini_endpoint: str = "https://generativelanguage.googleapis.com/v1beta"
+    generation_gemini_thinking_level: str = "minimal"
+    generation_gemini_thinking_budget: int | None = None
     generation_gemini_rpm: int = 5
     generation_gemini_input_usd_per_million: float = 0.75
     generation_gemini_output_usd_per_million: float = 3.75
@@ -44,7 +46,7 @@ class Settings(BaseSettings):
     generation_groq_input_usd_per_million: float = 0.075
     generation_groq_output_usd_per_million: float = 0.30
     generation_temperature: float = 0.0
-    generation_max_output_tokens: int = 512
+    generation_max_output_tokens: int = 1024
     generation_timeout_seconds: float = 30.0
     generation_max_retries: int = 3
     generation_max_query_chars: int = 2000

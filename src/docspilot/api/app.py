@@ -13,7 +13,12 @@ from docspilot.api.schemas import AskRequest
 from docspilot.core.config import get_settings
 from docspilot.core.logging import configure_logging
 from docspilot.core.qdrant import create_qdrant_client
-from docspilot.generation.providers import GenerationCache, HttpGenerator, RateLimiter
+from docspilot.generation.providers import (
+    GenerationCache,
+    HttpGenerator,
+    RateLimiter,
+    gemini_thinking_config,
+)
 from docspilot.generation.service import answer_events
 from docspilot.retrieval.components import (
     BasicQueryRewriter,
@@ -111,6 +116,15 @@ async def ask(payload: AskRequest, request: Request) -> StreamingResponse:
         timeout=settings.generation_timeout_seconds,
         max_retries=settings.generation_max_retries,
         limiter=request.app.state.generation_limiters[provider],
+        thinking_config=(
+            gemini_thinking_config(
+                model,
+                thinking_level=settings.generation_gemini_thinking_level,
+                thinking_budget=settings.generation_gemini_thinking_budget,
+            )
+            if provider == "gemini"
+            else None
+        ),
     )
     fallback_generators = []
     fallback_provider = "groq" if provider == "gemini" else "gemini"
@@ -146,6 +160,15 @@ async def ask(payload: AskRequest, request: Request) -> StreamingResponse:
                     timeout=settings.generation_timeout_seconds,
                     max_retries=settings.generation_max_retries,
                     limiter=request.app.state.generation_limiters[fallback_provider],
+                    thinking_config=(
+                        gemini_thinking_config(
+                            fallback_model,
+                            thinking_level=settings.generation_gemini_thinking_level,
+                            thinking_budget=settings.generation_gemini_thinking_budget,
+                        )
+                        if fallback_provider == "gemini"
+                        else None
+                    ),
                 )
             )
     try:

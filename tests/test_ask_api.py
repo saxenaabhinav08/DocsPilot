@@ -5,12 +5,13 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from docspilot.api import app as app_module
-from docspilot.generation.providers import ProviderChunk
+from docspilot.generation.providers import HttpGenerator, ProviderChunk
 from docspilot.ingest.models import Chunk
 from docspilot.retrieval.models import RetrievalResult, ScoredChunk
 
@@ -26,6 +27,7 @@ class FakeGenerator:
         self.calls = 0
         self.provider = provider
         self.model = model
+        self.thinking_config: dict[str, str | int] | None = None
 
     async def stream(self, request: object) -> AsyncIterator[ProviderChunk]:
         """Yield a response in two parts and usage metadata."""
@@ -128,6 +130,8 @@ def base_settings(**overrides: object) -> SimpleNamespace:
         "generation_groq_api_key": None,
         "generation_gemini_model": "fixture-model",
         "generation_gemini_endpoint": "https://example.invalid",
+        "generation_gemini_thinking_level": "minimal",
+        "generation_gemini_thinking_budget": None,
         "generation_gemini_rpm": 5,
         "generation_groq_model": "groq-fixture",
         "generation_groq_endpoint": "https://example.invalid",
@@ -329,3 +333,42 @@ def test_explicitly_enabled_fallback_is_used_before_any_primary_output(
     assert cached_events[-2][1]["provider"] == "groq"
     assert cached_events[-2][1]["cache_hit"] is True
     assert primary.calls == fallback.calls == 1
+
+
+def test_gemini_max_tokens_is_an_error_event_not_grounding_refusal(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    """The ask route surfaces adapter truncation as terminal error SSE, not refusal."""
+    retriever = FakeRetriever()
+    settings = base_settings(generation_gemini_api_key=SecretStr("fixture-key"))
+    configure_app(monkeypatch, tmp_path, settings, retriever)
+    event = {
+        "candidates": [{"finishReason": "MAX_TOKENS"}],
+        "usageMetadata": {
+            "promptTokenCount": 1409,
+            "candidatesTokenCount": 19,
+            "thoughtsTokenCount": 493,
+            "totalTokenCount": 1921,
+        },
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=f"data: {json.dumps(event)}\n\n", request=request)
+
+    generator = HttpGenerator(
+        provider="gemini",
+        model="gemini-3.6-flash",
+        endpoint="https://gemini.invalid/v1beta",
+        api_key="fixture-key",
+        rpm=100,
+        timeout=1,
+        max_retries=0,
+        transport=httpx.MockTransport(handler),
+    )
+    monkeypatch.setattr(app_module, "HttpGenerator", lambda **kwargs: generator)
+    with TestClient(app_module.app) as client:
+        response = client.post("/v1/ask", json={"query": "question"})
+
+    events = decode_events(response.text)
+    assert [name for name, _ in events] == ["sources", "error"]
+    assert "refusal" not in [name for name, _ in events]
