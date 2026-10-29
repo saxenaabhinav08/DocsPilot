@@ -147,6 +147,11 @@ class GenerationCache:
                 (key, response, json.dumps(dict(usage), sort_keys=True)),
             )
 
+    def delete(self, key: str) -> None:
+        """Remove a cached response that fails current grounding validation."""
+        with sqlite3.connect(self.path) as connection:
+            connection.execute("DELETE FROM generations WHERE cache_key = ?", (key,))
+
 
 class HttpGenerator:
     """OpenAI-compatible or Gemini REST streaming adapter using httpx."""

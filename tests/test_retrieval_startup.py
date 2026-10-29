@@ -1,5 +1,7 @@
 """API lifespan tests for reusable retrieval resources."""
 
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -18,14 +20,15 @@ class EmptyQdrant:
 
 
 def test_api_lifespan_builds_one_retrieval_service_without_model_downloads(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The API creates one service at startup and defers models when indexes are absent."""
     import docspilot.api.app as api
 
     created_services: list[object] = []
     qdrant = EmptyQdrant()
-    monkeypatch.setattr(api, "get_settings", lambda: Settings(qdrant_url=None))
+    settings = Settings(qdrant_url=None, generation_cache_path=str(tmp_path / "cache.sqlite3"))
+    monkeypatch.setattr(api, "get_settings", lambda: settings)
     monkeypatch.setattr(api, "create_qdrant_client", lambda settings, path: qdrant)
     original_service = api.MultiSourceRetrievalService
 

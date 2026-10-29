@@ -235,11 +235,14 @@ def test_uncited_or_sentinel_answer_uses_refusal_sequence_without_tokens(
     generator = FakeGenerator(answer)
     monkeypatch.setattr(app_module, "HttpGenerator", lambda **kwargs: generator)
     with TestClient(app_module.app) as client:
-        response = client.post("/v1/ask", json={"query": "question"})
+        responses = [client.post("/v1/ask", json={"query": "question"}) for _ in range(2)]
 
-    events = decode_events(response.text)
-    assert [name for name, _ in events] == ["sources", "refusal", "usage", "done"]
-    assert events[1][1]["message"] == "I couldn't find this in the docs."
+    for response in responses:
+        events = decode_events(response.text)
+        assert [name for name, _ in events] == ["sources", "refusal", "usage", "done"]
+        assert events[1][1]["message"] == "I couldn't find this in the docs."
+        assert events[-2][1]["cache_hit"] is False
+    assert generator.calls == 2
 
 
 def test_whitespace_query_is_rejected_by_request_schema() -> None:

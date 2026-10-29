@@ -238,6 +238,8 @@ async def answer_events(
 
     validated = validate_answer(full_text, context)
     if validated.refused:
+        if cache_hit:
+            cache.delete(cache_key)
         logger.info(
             "generation_answer_refused flags=%s generated_chars=%s "
             "valid_context_citations=%s generated_citation_numbers=%s",
@@ -255,7 +257,7 @@ async def answer_events(
         "thoughts_tokens": thoughts_tokens,
         "total_tokens": total_tokens,
     }
-    if not cache_hit and generated_any:
+    if not cache_hit and generated_any and not validated.refused:
         cache.put(cache_key, full_text, usage)
     yield sse_event(
         "usage",
