@@ -9,6 +9,9 @@ import httpx
 
 from docspilot.core.config import get_settings
 from docspilot.core.qdrant import create_qdrant_client
+from docspilot.eval.dataset import load_jsonl, write_counts
+from docspilot.eval.generation import run_generation, write_methodology_counts
+from docspilot.eval.review import review_dataset
 from docspilot.retrieval.collections import STRATEGIES, resolve_sources
 from docspilot.retrieval.components import (
     BasicQueryRewriter,
@@ -102,6 +105,20 @@ def main() -> None:
     ask_parser = subparsers.add_parser("ask", help="ask a grounded question over documentation")
     ask_parser.add_argument("query")
     ask_parser.add_argument("--source", action="append", dest="sources")
+    generation_parser = subparsers.add_parser(
+        "eval-generate", help="generate and filter synthetic evaluation candidates"
+    )
+    generation_parser.add_argument("--candidates", type=int, default=350)
+    generation_parser.add_argument("--batch-size", type=int, default=5)
+    generation_parser.add_argument("--seed", type=int, default=42)
+    generation_parser.add_argument("--confirm", action="store_true")
+    review_parser = subparsers.add_parser("eval-review", help="manually verify dataset items")
+    review_parser.add_argument("--reviewer", required=True)
+    review_parser.add_argument("--final", action="store_true")
+    stats_parser = subparsers.add_parser(
+        "eval-dataset-stats", help="regenerate dataset inventory counts from JSONL"
+    )
+    stats_parser.add_argument("--final", action="store_true")
     args = parser.parse_args()
     if args.command == "search":
         settings = get_settings()
@@ -116,6 +133,51 @@ def main() -> None:
             parser.error(str(error))
     elif args.command == "ask":
         _ask(args.query, args.sources)
+    elif args.command == "eval-generate":
+        if args.candidates < 350:
+            parser.error("--candidates must be at least 350")
+        if args.batch_size < 1:
+            parser.error("--batch-size must be positive")
+        root = _repository_root()
+        try:
+            run_generation(
+                settings=get_settings(),
+                pins_path=root / "evals" / "datasets" / "corpus-pins.yaml",
+                cache_dir=root / ".data" / "eval-corpora",
+                dataset_dir=root / "evals" / "datasets",
+                target=args.candidates,
+                batch_size=args.batch_size,
+                seed=args.seed,
+                confirm=args.confirm,
+            )
+        except (RuntimeError, ValueError, FileNotFoundError) as error:
+            print(f"Dataset generation stopped: {error}", file=sys.stderr)
+            raise SystemExit(2) from error
+    elif args.command == "eval-review":
+        root = _repository_root()
+        try:
+            review_dataset(
+                dataset_dir=root / "evals" / "datasets",
+                corpus_cache=root / ".data" / "eval-corpora",
+                pins_path=root / "evals" / "datasets" / "corpus-pins.yaml",
+                reviewer=args.reviewer,
+                final=args.final,
+            )
+        except (PermissionError, RuntimeError, ValueError, FileNotFoundError) as error:
+            print(f"Dataset review stopped: {error}", file=sys.stderr)
+            raise SystemExit(2) from error
+    elif args.command == "eval-dataset-stats":
+        if not args.final:
+            parser.error("dataset inventory includes sealed test data; pass --final explicitly")
+        root = _repository_root()
+        dataset_dir = root / "evals" / "datasets"
+        items = [
+            *load_jsonl(dataset_dir / "tuning.jsonl"),
+            *load_jsonl(dataset_dir / "test.jsonl", final=args.final),
+        ]
+        counts = write_counts(dataset_dir, items)
+        write_methodology_counts(root / "docs" / "eval-methodology.md", items)
+        print(json.dumps(counts, indent=2, sort_keys=True))
 
 
 def _ask(query: str, sources: list[str] | None) -> None:

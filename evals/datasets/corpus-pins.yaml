@@ -1,0 +1,17 @@
+schema_version: "1.0"
+dataset_version: m4a-1
+sources:
+  fastapi:
+    repo: https://github.com/fastapi/fastapi.git
+    docs_path: docs/en/docs
+    base_url: https://fastapi.tiangolo.com
+    version: upstream-main
+    license: MIT
+    commit: 79cab5bed28b24d92c185d236feb33f5783dfeb3
+  pydantic:
+    repo: https://github.com/pydantic/pydantic.git
+    docs_path: docs
+    base_url: https://docs.pydantic.dev/latest
+    version: upstream-main
+    license: MIT
+    commit: becee9cc0ef8132e854762448fde76aa56608c6b

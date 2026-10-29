@@ -1,0 +1,81 @@
+# Evaluation methodology (draft)
+
+## Dataset construction
+
+The candidate set is synthetically generated from FastAPI and Pydantic documentation using the
+configured Gemini model through DocsPilot's shared provider adapter. No provider calls are made
+by the implementation or its tests. Run `docspilot eval-generate` to view the estimated provider
+call count and minimum rate-limit duration; generation requires explicit `--confirm`. Responses
+are cached by the shared SQLite cache and completed source/category batches are written to
+`evals/datasets/raw_candidates.jsonl` so interrupted runs can resume.
+
+The future judge belongs to the separate M4b work and must use a different model from the Gemini
+dataset generator. This dataset-only milestone configures no judge.
+
+The category strata are factual lookup, how-to/multi-step, multi-chunk synthesis, code-example
+request, ambiguous, version-specific, and unanswerable. Questions are asked in natural developer
+language and must not copy distinctive wording from the source. Candidate generation reserves a
+larger unanswerable pool so at least 40 such items can survive automatic screening; the target is
+at least 350 raw candidates and at least 200 filtered items.
+
+Each item is Pydantic-validated JSONL. Evidence is document-level and records source, URL,
+heading path, and a verbatim contiguous quote (at least three words). Quotes are checked against
+the entire pinned source page.
+Unanswerable candidates are screened against a source-local BM25 index over pinned document
+sections; a provisional score threshold of 4.0 drops likely answerable questions. This is a
+lexical screening heuristic, not proof of absence. Surviving unanswerable candidates are flagged
+for human review. Questions are filtered for blank/short/long text, missing answerable reference
+answers, verbatim evidence failures, BM25 evidence, and local embedding near-duplicates (cosine
+threshold 0.92). Filter drop counts are written to `filter_report.json`.
+
+## Corpus and splits
+
+`evals/datasets/corpus-pins.yaml` records each source repository's full commit SHA, upstream
+version label, docs path, URL base, and license. Dataset generation checks out these exact SHAs
+under `.data/eval-corpora/`; it does not update the normal ingestion checkout. The generated
+header records the combined `corpus_version` and SHA-256 hashes for tuning and test JSONL.
+
+Items sharing a source-document section are kept in the same split. Multi-section evidence joins
+those groups to prevent leakage. A fixed seed targets an approximately 70/30 tuning/test split,
+stratified by source and category. The test file is sealed: loaders require the explicit `--final`
+flag. Tuning code must use the default loader path and cannot read test data accidentally.
+
+## Human verification
+
+Synthetic examples are not human-verified. Only a person using `docspilot eval-review` can accept
+or edit an item and set `verified: true`, `verified_by`, and `verified_at`. Reject removes an
+item; skip postpones it; every decision is resumable and recorded. Review order stratifies across
+categories, sources, answerability, and split. At least 60 items must be human-reviewed before
+the verified subset is usable for later judge calibration. Verification means a person reviewed
+the item and evidence; it does not claim independent semantic evaluation of retrieval results.
+
+## Biases and current inventory
+
+Questions originate from an LLM reading the same docs used as evidence, so phrasing, emphasis,
+and question difficulty may reflect generator bias. The local BM25 unanswerable filter can miss
+paraphrased evidence and can flag incidental lexical overlap. Upstream-main corpus pins are
+reproducible but do not provide a historical-version comparison unless additional versioned
+corpora are explicitly pinned. No candidate generation or human review has been run in this
+implementation turn; the inventory below is regenerated from the JSONL files by
+`docspilot eval-dataset-stats --final`.
+
+<!-- GENERATED_DATASET_COUNTS_START -->
+| Measure | Count |
+|---|---:|
+| Total | 0 |
+| Category `factual_lookup` | 0 |
+| Category `how_to_multi_step` | 0 |
+| Category `multi_chunk_synthesis` | 0 |
+| Category `code_example_request` | 0 |
+| Category `ambiguous` | 0 |
+| Category `version_specific` | 0 |
+| Category `unanswerable` | 0 |
+| Split `tuning` | 0 |
+| Split `test` | 0 |
+| Source `fastapi` | 0 |
+| Source `pydantic` | 0 |
+| Verified | 0 |
+| Unverified | 0 |
+| Answerable | 0 |
+| Unanswerable | 0 |
+<!-- GENERATED_DATASET_COUNTS_END -->

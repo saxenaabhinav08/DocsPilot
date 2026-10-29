@@ -1,0 +1,24 @@
+{
+  "answerable": 0,
+  "by_category": {
+    "ambiguous": 0,
+    "code_example_request": 0,
+    "factual_lookup": 0,
+    "how_to_multi_step": 0,
+    "multi_chunk_synthesis": 0,
+    "unanswerable": 0,
+    "version_specific": 0
+  },
+  "by_source": {
+    "fastapi": 0,
+    "pydantic": 0
+  },
+  "by_split": {
+    "test": 0,
+    "tuning": 0
+  },
+  "total": 0,
+  "unanswerable": 0,
+  "unverified": 0,
+  "verified": 0
+}
