@@ -8,6 +8,11 @@ by the implementation or its tests. Run `docspilot eval-generate` to view the es
 call count and minimum rate-limit duration; generation requires explicit `--confirm`. Responses
 are cached by the shared SQLite cache and completed source/category batches are written to
 `evals/datasets/raw_candidates.jsonl` so interrupted runs can resume.
+Generation prompts include a sorted snapshot of recent questions from the same source/category,
+bounded by configurable question-count and estimated-token limits. Dataset requests omit temperature
+so the selected provider uses its default; each item's `generated_with.temperature` is `null` to
+record that choice. Candidate JSONL progress is append-only. A local embedding duplicate filter runs
+per batch and stops generation when the configured duplicate rate is exceeded.
 
 The future judge belongs to the separate M4b work and must use a different model from the Gemini
 dataset generator. This dataset-only milestone configures no judge.

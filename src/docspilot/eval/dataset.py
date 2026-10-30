@@ -63,6 +63,7 @@ class GeneratedWith(BaseModel):
     provider: str
     model: str
     prompt_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    temperature: float | None = None
 
 
 class DatasetItem(BaseModel):
@@ -361,6 +362,15 @@ def deduplicate_questions(
             kept.append(item)
             kept_vectors.append(vector)
     return kept, dropped
+
+
+def append_jsonl(path: Path, items: Sequence[DatasetItem]) -> None:
+    """Append validated records without rewriting previously saved candidate bytes."""
+    if not items:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as output:
+        output.write("".join(item.model_dump_json() + "\n" for item in items))
 
 
 def filter_candidates(

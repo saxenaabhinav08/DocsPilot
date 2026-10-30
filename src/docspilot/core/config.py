@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     generation_gemini_rpm: int = 5
     generation_gemini_input_usd_per_million: float = 0.75
     generation_gemini_output_usd_per_million: float = 3.75
+    generation_exclusion_max_questions: int = 40
+    generation_exclusion_token_budget: int = 2000
+    generation_duplicate_rate_threshold: float = 0.5
     generation_groq_model: str = "openai/gpt-oss-20b"
     generation_groq_endpoint: str = "https://api.groq.com/openai/v1"
     generation_groq_rpm: int = 5

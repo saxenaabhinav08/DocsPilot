@@ -20,7 +20,7 @@ class GenerationRequest:
     prompt: str
     system: str
     model: str
-    temperature: float
+    temperature: float | None
     max_output_tokens: int
     thinking_config: dict[str, str | int] | None = None
 
@@ -189,9 +189,10 @@ class HttpGenerator:
             url = f"{self.endpoint}/models/{self.model}:streamGenerateContent?alt=sse"
             headers = {"x-goog-api-key": self.api_key}
             generation_config: dict[str, object] = {
-                "temperature": request.temperature,
                 "maxOutputTokens": request.max_output_tokens,
             }
+            if request.temperature is not None:
+                generation_config["temperature"] = request.temperature
             if request.thinking_config is not None:
                 generation_config["thinkingConfig"] = dict(request.thinking_config)
             body: dict[str, object] = {
@@ -208,11 +209,12 @@ class HttpGenerator:
                     {"role": "system", "content": request.system},
                     {"role": "user", "content": request.prompt},
                 ],
-                "temperature": request.temperature,
                 "max_tokens": request.max_output_tokens,
                 "stream": True,
                 "stream_options": {"include_usage": True},
             }
+            if request.temperature is not None:
+                body["temperature"] = request.temperature
         last_finish_reason: str | None = None
         last_usage: dict[str, object] = {}
         total_text_chars = 0

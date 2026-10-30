@@ -127,6 +127,34 @@ def test_gemini_adapter_retries_429_and_parses_sse_without_network(
     assert chunks == [ProviderChunk("hello", 7, 2)]
 
 
+def test_gemini_omits_temperature_when_provider_default_is_requested() -> None:
+    """A nullable temperature lets dataset generation use Gemini's provider default."""
+    payloads: list[dict[str, object]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        response_text = 'data: {"candidates":[]}'
+        return httpx.Response(200, text=response_text, request=request)
+
+    generator = HttpGenerator(
+        provider="gemini",
+        model="fixture-model",
+        endpoint="https://gemini.invalid/v1beta",
+        api_key="not-a-real-key",
+        rpm=30,
+        timeout=1,
+        max_retries=0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    async def run() -> None:
+        async for _ in generator.stream(GenerationRequest("q", "s", "model", None, 100)):
+            pass
+
+    asyncio.run(run())
+    assert "temperature" not in payloads[0]["generationConfig"]
+
+
 def test_http_generator_retries_timeout_before_success_without_network(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

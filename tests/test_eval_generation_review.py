@@ -1,6 +1,7 @@
 """Offline fake-provider and interactive review tests for M4a dataset workflows."""
 
 import asyncio
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -18,11 +19,15 @@ from docspilot.eval.dataset import (
     DatasetItem,
     GeneratedWith,
     GoldEvidence,
+    append_jsonl,
     corpus_version,
     file_sha256,
     write_jsonl,
 )
 from docspilot.eval.generation import (
+    _prompt,
+    _select_exclusions,
+    _select_sections,
     estimate_generation,
     generate_candidates,
     run_generation,
@@ -34,6 +39,32 @@ QUOTES = {
     "fastapi": "FastAPI validates path parameter values using declared Python types.",
     "pydantic": "Pydantic validates input data and reports structured errors.",
 }
+
+
+def test_prompt_excludes_prior_questions_in_stable_order() -> None:
+    """A batch prompt carries sorted, explicit same-stratum exclusions."""
+    corpus = pinned_fixture()
+    sections = _select_sections(corpus.sections, "fastapi", "factual_lookup", 42, 0)
+    first = _prompt(
+        "fastapi",
+        "factual_lookup",
+        sections,
+        1,
+        excluded_questions=["How does the endpoint parse values?", "What type is returned?"],
+    )
+    second = _prompt(
+        "fastapi",
+        "factual_lookup",
+        sections,
+        1,
+        excluded_questions=["What type is returned?", "How does the endpoint parse values?"],
+    )
+
+    assert first == second
+    assert first[1].index("How does the endpoint parse values?") < first[1].index(
+        "What type is returned?"
+    )
+    assert "Do not repeat or lightly rephrase" in first[1]
 
 
 def pinned_fixture() -> PinnedCorpus:
@@ -74,23 +105,39 @@ class FakeDatasetGenerator:
 
     def __init__(self) -> None:
         self.calls = 0
+        self.prompts: list[str] = []
+        self.requests: list[GenerationRequest] = []
+        self.temperatures: list[float | None] = []
 
     async def stream(self, request: GenerationRequest):
         """Return schema-shaped output without network or provider SDK access."""
         self.calls += 1
+        self.prompts.append(request.prompt)
+        self.requests.append(request)
+        self.temperatures.append(request.temperature)
         match = re.search(
             r"Create exactly (\d+) candidates for source=(\w+), category=(\w+)", request.prompt
         )
         assert match is not None
         count, source, category = int(match.group(1)), match.group(2), match.group(3)
+        exclusion_match = re.search(
+            r"EXCLUDED QUESTIONS \(sorted snapshot\): (\[.*?\])\n", request.prompt
+        )
+        excluded = set(json.loads(exclusion_match.group(1))) if exclusion_match else set()
         records: list[dict[str, Any]] = []
         for index in range(count):
             if category == "unanswerable":
+                question = f"Could {source} provide a lunar calendar integration for developers?"
+                suffix = 1
+                while question in excluded:
+                    question = (
+                        f"Could {source} provide lunar calendar integration variant {suffix}?"
+                    )
+                    suffix += 1
+                excluded.add(question)
                 records.append(
                     {
-                        "question": (
-                            f"Could {source} provide a moon calendar feature in case {index}?"
-                        ),
+                        "question": question,
                         "gold_evidence": [],
                         "reference_answer": "",
                     }
@@ -105,9 +152,15 @@ class FakeDatasetGenerator:
                 }
                 for section_index in ((1, 2) if category == "multi_chunk_synthesis" else (1,))
             ]
+            question = f"How can a developer use {source} for {category}?"
+            suffix = 1
+            while question in excluded:
+                question = f"How can a developer use {source} for {category}, variant {suffix}?"
+                suffix += 1
+            excluded.add(question)
             records.append(
                 {
-                    "question": f"How can a developer use {source} for {category} case {index}?",
+                    "question": question,
                     "gold_evidence": evidence,
                     "reference_answer": (
                         f"{source} supports the documented behavior in case {index}."
@@ -116,6 +169,20 @@ class FakeDatasetGenerator:
             )
         text = json.dumps(records)
         yield ProviderChunk(text, prompt_tokens=10, completion_tokens=20)
+
+
+class UniqueQuestionEmbedder:
+    """Return deterministic one-hot vectors so fixtures dedupe exact repeats only."""
+
+    def encode(self, texts: list[str]) -> list[list[float]]:
+        vectors = []
+        indexes = {text: index for index, text in enumerate(dict.fromkeys(texts))}
+        for text in texts:
+            index = indexes[text]
+            vector = [0.0] * len(indexes)
+            vector[index] = 1.0
+            vectors.append(vector)
+        return vectors
 
 
 def make_review_item(source: str, split: str, ordinal: int) -> DatasetItem:
@@ -172,6 +239,7 @@ def test_candidate_generation_is_batched_resumable_and_uses_fake_adapter(tmp_pat
             seed=42,
             generator=generator,
             cache=cache,
+            question_embedder=UniqueQuestionEmbedder(),
         )
     )
     first_call_count = generator.calls
@@ -185,6 +253,7 @@ def test_candidate_generation_is_batched_resumable_and_uses_fake_adapter(tmp_pat
             seed=42,
             generator=generator,
             cache=cache,
+            question_embedder=UniqueQuestionEmbedder(),
         )
     )
 
@@ -196,6 +265,204 @@ def test_candidate_generation_is_batched_resumable_and_uses_fake_adapter(tmp_pat
     assert {item.category for item in candidates} == set(CATEGORIES)
     assert all(item.corpus_version == corpus.corpus_version for item in candidates)
     assert all(len(item.generated_with.prompt_hash) == 64 for item in candidates)
+    assert all(item.generated_with.temperature is None for item in candidates)
+    assert all(temperature is None for temperature in generator.temperatures)
+
+
+def test_exclusions_are_stratum_limited_sorted_and_budgeted() -> None:
+    """Only a stable bounded set from matching source/category enters the next prompt."""
+    matching = make_review_item("fastapi", "tuning", 0).model_copy(
+        update={"question": "Which setting configures path validation?"}
+    )
+    other_source = make_review_item("pydantic", "tuning", 1)
+    other_category = make_review_item("fastapi", "test", 2).model_copy(
+        update={"category": "unanswerable", "answerable": False, "gold_evidence": []}
+    )
+    candidates = [matching, other_source, other_category]
+
+    selected = _select_exclusions(
+        candidates,
+        source="fastapi",
+        category="factual_lookup",
+        max_questions=40,
+        token_budget=20,
+    )
+
+    assert selected == [matching.question]
+    assert (
+        _select_exclusions([matching], source="fastapi", category="factual_lookup", max_questions=0)
+        == []
+    )
+
+
+def test_seeded_section_sampling_changes_by_batch_and_is_reproducible() -> None:
+    """Batch index diversifies selected sections deterministically."""
+    sections = pinned_fixture().sections
+    batch_zero = _select_sections(sections, "fastapi", "factual_lookup", 42, 0)
+    batch_one = _select_sections(sections, "fastapi", "factual_lookup", 42, 1)
+
+    assert batch_zero != batch_one
+    assert batch_zero == _select_sections(sections, "fastapi", "factual_lookup", 42, 0)
+    assert batch_one == _select_sections(sections, "fastapi", "factual_lookup", 42, 1)
+
+
+def test_fake_generator_uses_exclusions_to_yield_a_new_question() -> None:
+    """The offline fake obeys the same exclusion contract as the provider prompt."""
+    sections = _select_sections(pinned_fixture().sections, "fastapi", "factual_lookup", 42, 0)
+    prior = "How can a developer use fastapi for factual_lookup?"
+    _, prompt = _prompt("fastapi", "factual_lookup", sections, 1, excluded_questions=[prior])
+    generator = FakeDatasetGenerator()
+    request = GenerationRequest(prompt, "system", "fake", None, 100, None)
+
+    async def generated_question() -> str:
+        async for chunk in generator.stream(request):
+            return json.loads(chunk.text)[0]["question"]
+        raise AssertionError("fake generator returned no response")
+
+    assert asyncio.run(generated_question()) != prior
+
+
+def test_append_jsonl_preserves_existing_bytes_and_only_appends(tmp_path: Path) -> None:
+    """Candidate progress is append-only and leaves every prior byte intact."""
+    path = tmp_path / "raw_candidates.jsonl"
+    first = make_review_item("fastapi", "tuning", 0)
+    second = make_review_item("pydantic", "tuning", 1)
+    append_jsonl(path, [first])
+    old_bytes = path.read_bytes()
+    old_hash = hashlib.sha256(old_bytes).hexdigest()
+
+    append_jsonl(path, [second])
+
+    assert path.read_bytes().startswith(old_bytes)
+    assert hashlib.sha256(path.read_bytes()[: len(old_bytes)]).hexdigest() == old_hash
+
+
+def test_crash_resume_reuses_identical_batch_cache_without_provider_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash before append replays the same snapshotted prompt from disk cache."""
+    corpus = pinned_fixture()
+    dataset = tmp_path / "dataset"
+    settings = Settings(
+        generation_cache_path=str(tmp_path / "cache.sqlite3"),
+        generation_gemini_api_key=None,
+        generation_gemini_rpm=100,
+    )
+    generator = FakeDatasetGenerator()
+    cache = GenerationCache(tmp_path / "cache.sqlite3")
+    cache_keys: list[str] = []
+    cache_hits: list[str] = []
+    original_get = cache.get
+
+    def record_cache_access(key: str):
+        cache_keys.append(key)
+        response = original_get(key)
+        if response is not None:
+            cache_hits.append(key)
+        return response
+
+    monkeypatch.setattr(cache, "get", record_cache_access)
+    real_append = append_jsonl
+    append_attempts = 0
+
+    def fail_first_append(path: Path, items: list[DatasetItem]) -> None:
+        nonlocal append_attempts
+        append_attempts += 1
+        if append_attempts == 1:
+            raise OSError("simulated interruption before candidate append")
+        real_append(path, items)
+
+    monkeypatch.setattr("docspilot.eval.generation.append_jsonl", fail_first_append)
+    with pytest.raises(OSError, match="simulated interruption"):
+        asyncio.run(
+            generate_candidates(
+                settings=settings,
+                corpus=corpus,
+                dataset_dir=dataset,
+                target=350,
+                batch_size=350,
+                seed=42,
+                generator=generator,
+                cache=cache,
+                question_embedder=UniqueQuestionEmbedder(),
+            )
+        )
+    first_request = generator.requests[0]
+    first_prompt_hash = hashlib.sha256(
+        (first_request.system + "\n" + first_request.prompt).encode()
+    ).hexdigest()
+    monkeypatch.setattr("docspilot.eval.generation.append_jsonl", real_append)
+
+    result = asyncio.run(
+        generate_candidates(
+            settings=settings,
+            corpus=corpus,
+            dataset_dir=dataset,
+            target=350,
+            batch_size=350,
+            seed=42,
+            generator=generator,
+            cache=cache,
+            question_embedder=UniqueQuestionEmbedder(),
+        )
+    )
+
+    assert len(result) == 350
+    assert generator.calls == 14
+    assert result[0].generated_with.prompt_hash == first_prompt_hash
+    assert cache_hits[0] == cache_keys[0]
+    assert append_attempts == 1
+
+
+def test_generation_stops_when_duplicate_rate_exceeds_threshold(tmp_path: Path) -> None:
+    """A duplicate-only provider batch stops cleanly and preserves saved candidate bytes."""
+    corpus = pinned_fixture()
+    dataset = tmp_path / "evals" / "datasets"
+    dataset.mkdir(parents=True)
+    existing = make_review_item("fastapi", "tuning", 0).model_copy(
+        update={"corpus_version": corpus.corpus_version}
+    )
+    raw = dataset / "raw_candidates.jsonl"
+    write_jsonl(raw, [existing])
+    saved_hash = file_sha256(raw)
+
+    class DuplicateGenerator(FakeDatasetGenerator):
+        async def stream(self, request: GenerationRequest):
+            self.calls += 1
+            payload = {
+                "question": existing.question,
+                "gold_evidence": [
+                    {
+                        "source": "fastapi",
+                        "url": "https://docs.example/fastapi/1",
+                        "heading_path": ["Section 1"],
+                        "quote": QUOTES["fastapi"],
+                    }
+                ],
+                "reference_answer": "A documented answer.",
+            }
+            yield ProviderChunk(json.dumps([payload]), prompt_tokens=1, completion_tokens=1)
+
+    settings = Settings(
+        generation_cache_path=str(tmp_path / "cache.sqlite3"),
+        generation_gemini_api_key=None,
+        generation_gemini_rpm=100,
+    )
+    with pytest.raises(RuntimeError, match="duplicate rate"):
+        asyncio.run(
+            generate_candidates(
+                settings=settings,
+                corpus=corpus,
+                dataset_dir=dataset,
+                target=350,
+                batch_size=350,
+                seed=42,
+                generator=DuplicateGenerator(),
+                cache=GenerationCache(tmp_path / "cache.sqlite3"),
+                question_embedder=UniqueQuestionEmbedder(),
+            )
+        )
+    assert file_sha256(raw) == saved_hash
 
 
 def test_generation_requires_confirmation_after_call_and_duration_estimate(
