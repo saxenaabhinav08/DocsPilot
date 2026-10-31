@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from docspilot.ingest.models import Chunk
 
@@ -42,6 +42,37 @@ SOURCES = ("fastapi", "pydantic")
 MIN_QUESTION_CHARS = 15
 MAX_QUESTION_CHARS = 500
 DUPLICATE_COSINE_THRESHOLD = 0.92
+TRIAGE_VERSION = "distinctive-terms-v1"
+TRIAGE_IDF_CUTOFF = 4.0
+TRIAGE_TOP_K = 5
+TRIAGE_STEMMER_RULE = "ies,ing,ed,es,s,ly"
+TRIAGE_STATUSES = frozenset({"screen_passed", "manual_review_required", "likely_answerable"})
+TriageStatus = Literal["screen_passed", "manual_review_required", "likely_answerable", "unscreened"]
+
+
+class RareTermRecord(TypedDict):
+    """Corpus and top-five lexical match facts for one distinctive query token."""
+
+    term: str
+    idf: float | None
+    idf_infinite: bool
+    global_exact: bool
+    global_stem: bool
+    absent: bool
+    top_five_exact: bool
+    top_five_stem: bool
+    top_five_found: bool
+
+
+class UnanswerableTriageRecord(TypedDict):
+    """Versioned, auditable status attached to one unanswerable item ID."""
+
+    id: str
+    status: str
+    rare_terms: list[RareTermRecord]
+    top_pages: list[str]
+    triage_version: str
+    parameters: dict[str, float | int | str]
 
 
 class GoldEvidence(BaseModel):
@@ -79,7 +110,7 @@ class DatasetItem(BaseModel):
     gold_evidence: list[GoldEvidence]
     reference_answer: str
     split: Split
-    verified: bool = False
+    verified: StrictBool = False
     verified_by: str | None = None
     verified_at: datetime | None = None
     generated_with: GeneratedWith
@@ -154,6 +185,9 @@ class CorpusSearcher(Protocol):
     def top_score(self, source: str, question: str) -> tuple[float, str | None]:
         """Return the strongest source-local document score and URL, if present."""
 
+    def top_pages(self, source: str, question: str, *, limit: int) -> list[str]:
+        """Return distinct source-local pages ordered by their best section score."""
+
 
 class LocalBM25Searcher:
     """Small source-local BM25 index over pinned documentation sections."""
@@ -188,6 +222,22 @@ class LocalBM25Searcher:
         scores = bm25.get_scores(query_tokens)  # type: ignore[attr-defined]
         best = max(range(len(scores)), key=scores.__getitem__)
         return float(scores[best]), passages[best].url
+
+    def top_pages(self, source: str, question: str, *, limit: int) -> list[str]:
+        """Rank distinct pages by their highest-scoring section for this source."""
+        index = self._indexes.get(source)
+        query_tokens = self._tokenize(question)
+        if index is None or not query_tokens or limit <= 0:
+            return []
+        bm25, passages = index
+        scores = bm25.get_scores(query_tokens)  # type: ignore[attr-defined]
+        page_scores: dict[str, float] = {}
+        for passage, score in zip(passages, scores, strict=True):
+            page_scores[passage.url] = max(
+                page_scores.get(passage.url, float("-inf")), float(score)
+            )
+        ranked = sorted(page_scores.items(), key=lambda pair: pair[1], reverse=True)
+        return [url for url, _ in ranked[:limit]]
 
 
 class CandidatePayload(BaseModel):
@@ -300,36 +350,182 @@ def filter_reference_answers(items: Sequence[DatasetItem]) -> tuple[list[Dataset
     return kept, len(items) - len(kept)
 
 
+def _suffix_stem(token: str) -> str:
+    """Apply the documented small suffix rule used by the dataset triage screen."""
+    for suffix in ("ies", "ing", "ed", "es", "s", "ly"):
+        if len(token) > len(suffix) + 2 and token.endswith(suffix):
+            return token[: -len(suffix)] + ("y" if suffix == "ies" else "")
+    return token
+
+
+def _build_triage_index(
+    documents: Mapping[tuple[str, str], str],
+) -> tuple[dict[tuple[str, str], set[str]], dict[tuple[str, str], set[str]], Counter[str]]:
+    """Build page token, suffix-stem, and document-frequency indexes once per corpus."""
+    from docspilot.retrieval.engine import tokenize
+
+    page_tokens = {key: set(tokenize(text)) for key, text in documents.items()}
+    page_stems = {
+        key: {_suffix_stem(token) for token in tokens} for key, tokens in page_tokens.items()
+    }
+    document_frequency = Counter(token for tokens in page_tokens.values() for token in tokens)
+    return page_tokens, page_stems, document_frequency
+
+
+def _triage_with_index(
+    item: DatasetItem,
+    top_pages: Sequence[str],
+    *,
+    page_tokens: Mapping[tuple[str, str], set[str]],
+    page_stems: Mapping[tuple[str, str], set[str]],
+    document_frequency: Mapping[str, int],
+    page_count: int,
+    idf_cutoff: float,
+    top_k: int,
+) -> UnanswerableTriageRecord:
+    """Classify one item using a prebuilt immutable lexical corpus index."""
+    from docspilot.retrieval.engine import tokenize
+
+    query_tokens = sorted({token for token in tokenize(item.question) if len(token) >= 3})
+    rare = [
+        token
+        for token in query_tokens
+        if token not in document_frequency
+        or math.log(page_count / document_frequency[token]) >= idf_cutoff
+    ]
+    source_top_pages = [
+        (item.source, url) for url in top_pages[:top_k] if (item.source, url) in page_tokens
+    ]
+    term_records: list[RareTermRecord] = []
+    for token in rare:
+        token_stem = _suffix_stem(token)
+        global_exact = any(token in tokens for tokens in page_tokens.values())
+        global_stem = any(token_stem in page_stems[key] for key in page_stems)
+        top_exact = any(token in page_tokens[key] for key in source_top_pages)
+        top_stem = any(token_stem in page_stems[key] for key in source_top_pages)
+        absent = not (global_exact or global_stem)
+        top_found = top_exact or top_stem
+        df = document_frequency.get(token, 0)
+        term_records.append(
+            {
+                "term": token,
+                "idf": None if df == 0 else math.log(page_count / df),
+                "idf_infinite": df == 0,
+                "global_exact": global_exact,
+                "global_stem": global_stem,
+                "absent": absent,
+                "top_five_exact": top_exact,
+                "top_five_stem": top_stem,
+                "top_five_found": top_found,
+            }
+        )
+
+    if (
+        rare
+        and any(term["absent"] for term in term_records)
+        and not any(term["top_five_found"] for term in term_records)
+    ):
+        status: TriageStatus = "screen_passed"
+    elif rare and all(term["top_five_found"] for term in term_records):
+        status = "likely_answerable"
+    else:
+        status = "manual_review_required"
+    return {
+        "id": item.id,
+        "status": status,
+        "rare_terms": term_records,
+        "top_pages": list(top_pages[:top_k]),
+        "triage_version": TRIAGE_VERSION,
+        "parameters": {
+            "idf_cutoff": idf_cutoff,
+            "stemmer_rule": TRIAGE_STEMMER_RULE,
+            "top_k": top_k,
+            "page_count": page_count,
+        },
+    }
+
+
+def triage_unanswerable(
+    item: DatasetItem,
+    documents: Mapping[tuple[str, str], str],
+    top_pages: Sequence[str],
+    *,
+    idf_cutoff: float = TRIAGE_IDF_CUTOFF,
+    top_k: int = TRIAGE_TOP_K,
+) -> UnanswerableTriageRecord:
+    """Classify one unanswerable item using versioned, corpus-local lexical evidence."""
+    page_tokens, page_stems, document_frequency = _build_triage_index(documents)
+    return _triage_with_index(
+        item,
+        top_pages,
+        page_tokens=page_tokens,
+        page_stems=page_stems,
+        document_frequency=document_frequency,
+        page_count=len(page_tokens),
+        idf_cutoff=idf_cutoff,
+        top_k=top_k,
+    )
+
+
+def triage_status(record: Mapping[str, object] | None) -> TriageStatus:
+    """Read a recorded status, treating missing data as unscreened and rejecting unknowns."""
+    if record is None or "status" not in record:
+        return "unscreened"
+    status = record["status"]
+    if not isinstance(status, str) or status not in TRIAGE_STATUSES:
+        raise ValueError(f"Unknown unanswerable triage status: {status!r}")
+    return status  # type: ignore[return-value]
+
+
+def force_unverified_unanswerables_to_tuning(
+    items: Sequence[DatasetItem],
+) -> list[DatasetItem]:
+    """Keep items without an explicit human verification boolean out of the test split."""
+    return [
+        item.model_copy(update={"split": "tuning"})
+        if not item.answerable and item.verified is not True and item.split == "test"
+        else item
+        for item in items
+    ]
+
+
 def filter_unanswerable(
     items: Sequence[DatasetItem],
     searcher: CorpusSearcher,
     *,
-    strong_evidence_threshold: float,
-) -> tuple[list[DatasetItem], int, list[dict[str, object]]]:
-    """Screen unanswerable candidates with pinned-corpus BM25 and flag them for review."""
+    documents: Mapping[tuple[str, str], str],
+    idf_cutoff: float = TRIAGE_IDF_CUTOFF,
+    top_k: int = TRIAGE_TOP_K,
+) -> tuple[list[DatasetItem], int, dict[str, UnanswerableTriageRecord]]:
+    """Triage unanswerable candidates and exclude likely-answerable ones pending review."""
     kept: list[DatasetItem] = []
-    checks: list[dict[str, object]] = []
+    records: dict[str, UnanswerableTriageRecord] = {}
     dropped = 0
+    page_tokens, page_stems, document_frequency = _build_triage_index(documents)
     for item in items:
         if item.answerable:
             kept.append(item)
             continue
-        score, url = searcher.top_score(item.source, item.question)
-        strong = score >= strong_evidence_threshold
-        checks.append(
-            {
-                "id": item.id,
-                "bm25_top_score": score,
-                "top_url": url,
-                "strong_evidence_found": strong,
-                "human_review_required": True,
-            }
+        urls = searcher.top_pages(item.source, item.question, limit=top_k)
+        record = _triage_with_index(
+            item,
+            urls,
+            page_tokens=page_tokens,
+            page_stems=page_stems,
+            document_frequency=document_frequency,
+            page_count=len(page_tokens),
+            idf_cutoff=idf_cutoff,
+            top_k=top_k,
         )
-        if strong:
+        prior = records.get(item.id)
+        if prior is not None and prior != record:
+            raise ValueError(f"Conflicting unanswerable triage records for item ID {item.id!r}")
+        records[item.id] = record
+        if triage_status(record) == "likely_answerable":
             dropped += 1
         else:
             kept.append(item)
-    return kept, dropped, checks
+    return kept, dropped, records
 
 
 def _cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -379,9 +575,10 @@ def filter_candidates(
     searcher: CorpusSearcher,
     embedder: QuestionEmbedder,
     *,
-    strong_evidence_threshold: float,
+    idf_cutoff: float = TRIAGE_IDF_CUTOFF,
+    top_k: int = TRIAGE_TOP_K,
     section_paths: Mapping[tuple[str, str], set[tuple[str, ...]]] | None = None,
-) -> tuple[list[DatasetItem], FilterReport, list[dict[str, object]]]:
+) -> tuple[list[DatasetItem], FilterReport, dict[str, UnanswerableTriageRecord]]:
     """Run all automatic filters before anything enters the human-review queue."""
     dropped: dict[str, int] = {}
     current, tallies = question_text_filter(items)
@@ -390,14 +587,18 @@ def filter_candidates(
     dropped["missing_reference_answer"] = count
     current, count = filter_evidence(current, documents, section_paths)
     dropped["invalid_or_missing_evidence"] = count
-    current, count, checks = filter_unanswerable(
-        current, searcher, strong_evidence_threshold=strong_evidence_threshold
+    current, count, triage_records = filter_unanswerable(
+        current,
+        searcher,
+        documents=documents,
+        idf_cutoff=idf_cutoff,
+        top_k=top_k,
     )
-    dropped["unanswerable_with_strong_retrieval_evidence"] = count
+    dropped["unanswerable_likely_answerable"] = count
     current, count = deduplicate_questions(current, embedder)
     dropped["near_duplicate_question"] = count
     report = FilterReport(input_count=len(items), dropped=dropped, output_count=len(current))
-    return current, report, checks
+    return current, report, triage_records
 
 
 def overlaps_evidence(chunk: Chunk, evidence: GoldEvidence, *, min_word_overlap: int = 2) -> bool:
@@ -561,11 +762,16 @@ def load_jsonl(path: Path, *, final: bool = False) -> list[DatasetItem]:
         raise PermissionError("The sealed test split requires the explicit --final flag.")
     if not path.exists():
         return []
-    return [
-        DatasetItem.model_validate_json(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line
-    ]
+    items: list[DatasetItem] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line:
+            continue
+        raw = json.loads(line)
+        if isinstance(raw, dict):
+            # Only JSON boolean true from a human-reviewed file is recognized as verified.
+            raw["verified"] = raw.get("verified") is True
+        items.append(DatasetItem.model_validate(raw))
+    return items
 
 
 def load_split(dataset_dir: Path, split: Split, *, final: bool = False) -> list[DatasetItem]:

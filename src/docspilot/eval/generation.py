@@ -31,6 +31,7 @@ from docspilot.eval.dataset import (
     corpus_version,
     deduplicate_questions,
     filter_candidates,
+    force_unverified_unanswerables_to_tuning,
     load_jsonl,
     make_item,
     split_by_section,
@@ -53,7 +54,6 @@ DEFAULT_TARGET = 350
 DEFAULT_BATCH_SIZE = 5
 UNANSWERABLE_FRACTION = 0.30
 MIN_UNANSWERABLE_CANDIDATES = 80
-STRONG_BM25_THRESHOLD = 4.0
 DEFAULT_EXCLUSION_MAX_QUESTIONS = 40
 DEFAULT_EXCLUSION_TOKEN_BUDGET = 2000
 DEFAULT_DUPLICATE_RATE_THRESHOLD = 0.5
@@ -465,27 +465,28 @@ def finalize_dataset(
     candidates: list[DatasetItem],
     seed: int,
     embedding_model: str = "BAAI/bge-small-en-v1.5",
-    strong_evidence_threshold: float = STRONG_BM25_THRESHOLD,
 ) -> FilterReport:
     """Filter, split, hash, and report a completed candidate pool."""
     embedder = SentenceTransformerEmbedder(embedding_model)
     section_paths: dict[tuple[str, str], set[tuple[str, ...]]] = defaultdict(set)
     for section in corpus.sections:
         section_paths[(section.source, section.url)].add(section.heading_path)
-    kept, report, checks = filter_candidates(
+    kept, report, triage_records = filter_candidates(
         candidates,
         corpus.documents,
         LocalBM25Searcher(to_bm25_passages(corpus)),
         embedder,
-        strong_evidence_threshold=strong_evidence_threshold,
         section_paths=section_paths,
     )
     dataset_dir.mkdir(parents=True, exist_ok=True)
     (dataset_dir / "filter_report.json").write_text(
         report.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )
-    (dataset_dir / "unanswerable_checks.jsonl").write_text(
-        "".join(json.dumps(check, sort_keys=True) + "\n" for check in checks),
+    (dataset_dir / "unanswerable_triage.jsonl").write_text(
+        "".join(
+            json.dumps(triage_records[item_id], sort_keys=True) + "\n"
+            for item_id in sorted(triage_records)
+        ),
         encoding="utf-8",
     )
     if len(kept) < 200 or sum(not item.answerable for item in kept) < 40:
@@ -495,7 +496,7 @@ def finalize_dataset(
             file=sys.stderr,
         )
         return report
-    split_items = split_by_section(kept, seed=seed)
+    split_items = force_unverified_unanswerables_to_tuning(split_by_section(kept, seed=seed))
     tuning = [item for item in split_items if item.split == "tuning"]
     test = [item for item in split_items if item.split == "test"]
     write_jsonl(dataset_dir / "tuning.jsonl", tuning)

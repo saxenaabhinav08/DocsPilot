@@ -13,8 +13,10 @@ from docspilot.eval.dataset import (
     DatasetItem,
     evidence_context,
     file_sha256,
+    force_unverified_unanswerables_to_tuning,
     load_jsonl,
     stratified_review_order,
+    triage_status,
     write_counts,
     write_jsonl,
 )
@@ -60,12 +62,18 @@ def _show_item(
     output(f"Reference answer: {item.reference_answer or '(none; unanswerable item)'}")
     if not item.answerable:
         check = unanswerable_checks.get(item.id, {})
-        top_url = check.get("top_url")
+        status = triage_status(check)
+        top_pages = check.get("top_pages", [])
+        top_url = top_pages[0] if isinstance(top_pages, list) and top_pages else None
         top_context = documents.get((item.source, str(top_url)), "") if top_url else ""
+        status_text = {
+            "screen_passed": "Automatic screen passed (heuristic)",
+            "manual_review_required": "Manual review required: lexical evidence is inconclusive",
+            "likely_answerable": "Likely answerable; excluded pending review",
+            "unscreened": "Screen status unavailable",
+        }[status]
         output(
-            "Automatic BM25 screen passed; unanswerable label still requires human review. "
-            f"top_score={check.get('bm25_top_score', 'unknown')} "
-            f"top_url={top_url or 'none'}\nTop document context: "
+            f"{status_text}. top_pages={top_pages or 'none'}\nTop document context: "
             f"{top_context[:500] or '(no matching document)'}"
         )
     for index, evidence in enumerate(item.gold_evidence, 1):
@@ -99,6 +107,9 @@ def _persist(
     by_split: dict[str, list[DatasetItem]],
 ) -> None:
     """Atomically persist reviewed splits and refresh their hash manifest."""
+    safe_items = force_unverified_unanswerables_to_tuning([*by_split["tuning"], *by_split["test"]])
+    by_split["tuning"] = [item for item in safe_items if item.split == "tuning"]
+    by_split["test"] = [item for item in safe_items if item.split == "test"]
     write_jsonl(dataset_dir / "tuning.jsonl", by_split["tuning"])
     write_jsonl(dataset_dir / "test.jsonl", by_split["test"])
     update_header_hashes(dataset_dir)
@@ -141,13 +152,33 @@ def review_dataset(
         "tuning": load_jsonl(dataset_dir / "tuning.jsonl"),
         "test": load_jsonl(dataset_dir / "test.jsonl", final=True),
     }
-    checks_path = dataset_dir / "unanswerable_checks.jsonl"
+    safe_items = force_unverified_unanswerables_to_tuning([*by_split["tuning"], *by_split["test"]])
+    by_split = {
+        "tuning": [item for item in safe_items if item.split == "tuning"],
+        "test": [item for item in safe_items if item.split == "test"],
+    }
+    checks_path = dataset_dir / "unanswerable_triage.jsonl"
+    if not checks_path.exists():
+        checks_path = dataset_dir / "unanswerable_checks.jsonl"
     checks = (
         [json.loads(line) for line in checks_path.read_text(encoding="utf-8").splitlines() if line]
         if checks_path.exists()
         else []
     )
     checks_by_id = {str(check["id"]): check for check in checks}
+    raw_path = dataset_dir / "raw_candidates.jsonl"
+    if raw_path.exists():
+        existing_ids = {item.id for items in by_split.values() for item in items}
+        for candidate in load_jsonl(raw_path):
+            record = checks_by_id.get(candidate.id)
+            if (
+                candidate.id not in existing_ids
+                and not candidate.answerable
+                and candidate.verified is not True
+                and triage_status(record) == "likely_answerable"
+            ):
+                by_split["tuning"].append(candidate.model_copy(update={"split": "tuning"}))
+                existing_ids.add(candidate.id)
     all_items = [*by_split["tuning"], *by_split["test"]]
     order = stratified_review_order(all_items, seed=header.seed)
     output(

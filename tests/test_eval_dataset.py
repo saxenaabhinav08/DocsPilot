@@ -1,6 +1,9 @@
 """Offline validation, filtering, split, and span matching for M4a dataset records."""
 
+import json
+import math
 from collections import Counter
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -21,6 +24,7 @@ from docspilot.eval.dataset import (
     filter_evidence,
     filter_reference_answers,
     filter_unanswerable,
+    force_unverified_unanswerables_to_tuning,
     item_matches_chunk,
     load_jsonl,
     load_split,
@@ -28,6 +32,8 @@ from docspilot.eval.dataset import (
     question_text_filter,
     split_by_section,
     stratified_review_order,
+    triage_status,
+    triage_unanswerable,
 )
 from docspilot.ingest.chunkers import fixed_size, heading_aware, recursive_character
 from docspilot.ingest.models import Chunk
@@ -82,8 +88,12 @@ class FakeSearcher:
     """Source-local retrieval fixture for unanswerable screening."""
 
     def top_score(self, source: str, question: str) -> tuple[float, str | None]:
-        """Return strong evidence only for the deliberately answerable-like query."""
+        """Return a stable fixture score for the compatibility protocol method."""
         return (9.0, "https://docs.example/known") if "covered" in question else (0.0, None)
+
+    def top_pages(self, source: str, question: str, *, limit: int) -> list[str]:
+        """Rank the known page only when the query contains its distinctive term."""
+        return ["https://docs.example/known"][:limit] if "covered" in question else []
 
 
 def test_schema_rejects_unknown_category_and_records_provenance() -> None:
@@ -296,30 +306,152 @@ def test_document_span_matching_works_with_all_three_chunkers() -> None:
         assert any(item_matches_chunk(item, chunk) for chunk in retrieval_chunks), strategy
 
 
-def test_unanswerable_candidates_are_screened_and_flagged_for_human_review() -> None:
-    """Strong corpus evidence drops an unanswerable item; survivors remain review flagged."""
+def test_unanswerable_candidates_use_heuristic_status_and_id_keyed_records() -> None:
+    """Only all-term top-five hits are excluded; status association uses stable IDs."""
     candidates = [
         make_item_for(
             answerable=False,
             category="unanswerable",
-            question="What covered feature is available in this library?",
+            question="covered magicword",
         ),
         make_item_for(
             answerable=False,
             category="unanswerable",
-            question="Does the library render a moon phase calendar?",
+            question="moonphase calendar",
         ),
     ]
-    kept, dropped, checks = filter_unanswerable(
-        candidates, FakeSearcher(), strong_evidence_threshold=4.0
+    documents = {("fastapi", "https://docs.example/known"): "covered magicword"}
+    shuffled_with_duplicate = [candidates[1], candidates[0], candidates[1]]
+    kept, dropped, records = filter_unanswerable(
+        shuffled_with_duplicate,
+        FakeSearcher(),
+        documents=documents,
+        idf_cutoff=0.0,
     )
 
     assert dropped == 1
-    assert len(kept) == 1
-    assert checks[0]["human_review_required"] is True
-    assert checks[0]["strong_evidence_found"] is True
-    assert checks[1]["human_review_required"] is True
-    assert checks[1]["strong_evidence_found"] is False
+    assert [item.id for item in kept] == [candidates[1].id, candidates[1].id]
+    assert records[candidates[0].id]["status"] == "likely_answerable"
+    assert records[candidates[1].id]["status"] == "screen_passed"
+    assert records[candidates[1].id]["parameters"] == {
+        "idf_cutoff": 0.0,
+        "stemmer_rule": "ies,ing,ed,es,s,ly",
+        "top_k": 5,
+        "page_count": 1,
+    }
+    assert len(records) == 2
+
+
+def test_triage_boundaries_absence_stemming_and_no_rare_terms() -> None:
+    """The IDF boundary is inclusive and statuses are mutually exclusive."""
+    item = make_item_for(answerable=False, category="unanswerable", question="policies nebula")
+    documents = {
+        ("fastapi", "https://docs.example/p1"): "policies common",
+        ("pydantic", "https://docs.example/p2"): "common",
+    }
+    record = triage_unanswerable(
+        item,
+        documents,
+        ["https://docs.example/p1"],
+        idf_cutoff=0.0,
+    )
+    by_term = {term["term"]: term for term in record["rare_terms"]}
+    assert by_term["policies"]["idf"] == pytest.approx(math.log(2))
+    assert by_term["policies"]["global_exact"] is True
+    assert by_term["policies"]["top_five_exact"] is True
+    assert by_term["nebula"]["idf_infinite"] is True
+    assert by_term["nebula"]["absent"] is True
+    assert record["status"] == "manual_review_required"
+
+    suffix_match = triage_unanswerable(
+        item.model_copy(update={"question": "policy"}),
+        {
+            ("fastapi", "https://docs.example/p1"): "policies",
+            ("pydantic", "https://docs.example/p2"): "other",
+        },
+        [],
+        idf_cutoff=0.0,
+    )
+    assert suffix_match["rare_terms"][0]["global_exact"] is False
+    assert suffix_match["rare_terms"][0]["global_stem"] is True
+
+    no_rare = triage_unanswerable(
+        item.model_copy(update={"question": "common common"}), documents, [], idf_cutoff=4.0
+    )
+    assert no_rare["rare_terms"] == []
+    assert no_rare["status"] == "manual_review_required"
+
+    exact_boundary = triage_unanswerable(
+        item.model_copy(update={"question": "policy"}),
+        {
+            ("fastapi", "https://docs.example/one"): "policy",
+            ("pydantic", "https://docs.example/two"): "other",
+        },
+        [],
+        idf_cutoff=math.log(2),
+    )
+    assert exact_boundary["rare_terms"][0]["idf"] == pytest.approx(math.log(2))
+    assert exact_boundary["status"] == "manual_review_required"
+
+
+def test_global_presence_in_other_source_is_not_absence() -> None:
+    """IDF absence is global even though the top-five pages remain source-local."""
+    item = make_item_for(
+        source="fastapi",
+        answerable=False,
+        category="unanswerable",
+        question="pydanticfeature",
+    )
+    record = triage_unanswerable(
+        item,
+        {
+            ("fastapi", "https://docs.example/fastapi"): "ordinary library guide",
+            ("pydantic", "https://docs.example/pydantic"): "pydanticfeature details",
+        },
+        [],
+        idf_cutoff=0.0,
+    )
+    term = record["rare_terms"][0]
+    assert term["global_exact"] is True
+    assert term["absent"] is False
+    assert term["top_five_found"] is False
+    assert record["status"] == "manual_review_required"
+
+
+def test_missing_and_unknown_triage_status_handling() -> None:
+    """Legacy/missing metadata is unscreened; corrupt future values fail explicitly."""
+    assert triage_status(None) == "unscreened"
+    assert triage_status({}) == "unscreened"
+    with pytest.raises(ValueError, match="Unknown unanswerable triage status"):
+        triage_status({"status": "auto_approved"})
+
+
+def test_unverified_unanswerables_are_forced_to_tuning(tmp_path: Path) -> None:
+    """Only an explicit boolean true from review may leave an unanswerable in test."""
+    unverified = make_item_for(answerable=False, category="unanswerable").model_copy(
+        update={"split": "test"}
+    )
+    malformed_verified = unverified.model_copy(update={"verified": "true"})
+    verified = unverified.model_copy(update={"verified": True})
+    answerable = make_item_for().model_copy(update={"split": "test"})
+    result = force_unverified_unanswerables_to_tuning(
+        [unverified, malformed_verified, verified, answerable]
+    )
+    assert [item.split for item in result] == ["tuning", "tuning", "test", "test"]
+
+    malformed_path = tmp_path / "unrecognized-verified.jsonl"
+    payload = unverified.model_dump() | {"verified": "yes"}
+    malformed_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    loaded = load_jsonl(malformed_path)
+    assert loaded[0].verified is False
+
+
+def test_generated_dataset_items_are_never_human_verified() -> None:
+    """Candidate construction leaves verification to the explicit review workflow."""
+    generated = make_item_for()
+    assert generated.verified is False
+    assert generated.verified_by is None
+    assert generated.verified_at is None
 
 
 def test_local_bm25_searcher_returns_top_document_for_each_source() -> None:
@@ -342,6 +474,9 @@ def test_local_bm25_searcher_returns_top_document_for_each_source() -> None:
 
     assert score != 0
     assert url == "https://docs.example/pydantic"
+    assert searcher.top_pages("pydantic", "How does Pydantic validate input data?", limit=5) == [
+        "https://docs.example/pydantic"
+    ]
 
 
 def test_stratified_queue_spans_required_dimensions_in_first_60() -> None:

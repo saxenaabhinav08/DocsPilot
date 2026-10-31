@@ -13,14 +13,17 @@
 - Generation: stratify by both source and category with a fixed seed; call the shared Gemini HTTP
   adapter only after showing an upper-bound call and RPM-floor estimate and receiving `--confirm`.
   Candidate prompts are cached through the shared SQLite cache and written by completed batches
-  to JSONL for resume. Apply length, reference-answer, verbatim-evidence, local BM25
-  unanswerable-screening, and local embedding near-duplicate filters before review. The
-  provisional BM25 threshold is a screening heuristic, not a calibrated retrieval metric; all
-  retained unanswerable candidates remain explicitly flagged for human review.
+  to JSONL for resume. Apply length, reference-answer, verbatim-evidence, versioned distinctive-
+  term triage, and local embedding near-duplicate filters before review. Triage uses page-level
+  IDF from the pinned corpus and source-local top-five BM25 pages. Status records are keyed by
+  item ID and persisted additively. The three statuses are provisional heuristics, never evidence
+  of answerability; only likely-answerable candidates leave the unanswerable pool and remain in
+  triage records for review.
 - Splits: group items by connected source-document sections (including multi-document evidence),
   then assign groups toward a seeded, approximately 70/30 category/source-stratified split.
   Store tuning and test JSONL separately and hash both in `header.json`. Dataset loaders reject
-  test data unless the caller supplies the explicit final authorization flag.
+  test data unless the caller supplies the explicit final authorization flag. Any unanswerable
+  item without explicit human verification is forced into tuning before split files are written.
 - Review: only an explicit human accept or edit sets `verified`, `verified_by`, and
   `verified_at`. Review changes persist after every action; reject removes an item and skip
   defers it. The stratified queue prioritizes broad coverage early. Test-set review requires

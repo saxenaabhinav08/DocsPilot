@@ -26,12 +26,18 @@ at least 350 raw candidates and at least 200 filtered items.
 Each item is Pydantic-validated JSONL. Evidence is document-level and records source, URL,
 heading path, and a verbatim contiguous quote (at least three words). Quotes are checked against
 the entire pinned source page.
-Unanswerable candidates are screened against a source-local BM25 index over pinned document
-sections; a provisional score threshold of 4.0 drops likely answerable questions. This is a
-lexical screening heuristic, not proof of absence. Surviving unanswerable candidates are flagged
-for human review. Questions are filtered for blank/short/long text, missing answerable reference
-answers, verbatim evidence failures, BM25 evidence, and local embedding near-duplicates (cosine
-threshold 0.92). Filter drop counts are written to `filter_report.json`.
+Unanswerable candidates receive a versioned lexical triage record. Rare query terms use page-level
+IDF `ln(N_pages / df)` with an inclusive cutoff of 4.0, computed from the pinned corpus. Terms
+match exactly or through the explicit `ies`, `ing`, `ed`, `es`, `s`, `ly` suffix rule. Top-five
+matches are distinct pages ranked by their best source-local BM25 section score. The statuses
+`screen_passed`, `manual_review_required`, and `likely_answerable` are heuristic labels only;
+none establishes whether a question is answerable. Only likely-answerable items leave the
+unanswerable candidate pool, and their ID-keyed triage details remain in the additive
+`unanswerable_triage.jsonl` file. Other unanswerable items still require human review. Unreviewed
+unanswerables are assigned to tuning, never held-out test. Questions are filtered for
+blank/short/long text, missing answerable reference answers, verbatim evidence failures, triage,
+and local embedding near-duplicates (cosine threshold 0.92). Filter drop counts are written to
+`filter_report.json`.
 
 ## Corpus and splits
 
