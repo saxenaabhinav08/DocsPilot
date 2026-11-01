@@ -39,6 +39,16 @@ blank/short/long text, missing answerable reference answers, verbatim evidence f
 and local embedding near-duplicates (cosine threshold 0.92). Filter drop counts are written to
 `filter_report.json`.
 
+`uv run docspilot eval-prepare` builds a local-only provisional review directory under
+`evals/datasets/prepared/` from the existing raw candidates. It verifies the pinned corpus,
+reuses the same filters and local deduplication as finalization, and keeps every prepared item in
+the tuning split with `verified: false`. The manifest reports whether the unchanged finalization
+minimums would be met; it does not apply those minimums or assign a held-out split. The command
+never overwrites an existing prepared directory. Use `--rebuild-to` with a new directory to
+create another review copy while preserving existing review decisions. Review a prepared copy with
+`eval-review --tuning-only --dataset-dir <prepared-dir>` (the prepared path is required; it does
+not default to the official dataset root).
+
 ## Corpus and splits
 
 `evals/datasets/corpus-pins.yaml` records each source repository's full commit SHA, upstream
@@ -59,6 +69,14 @@ item; skip postpones it; every decision is resumable and recorded. Review order 
 categories, sources, answerability, and split. At least 60 items must be human-reviewed before
 the verified subset is usable for later judge calibration. Verification means a person reviewed
 the item and evidence; it does not claim independent semantic evaluation of retrieval results.
+
+`eval-review --tuning-only` reviews only `tuning.jsonl` in an explicit `--dataset-dir` (a
+provisional prepared copy). It never opens, reads, hashes, or writes `test.jsonl`; header and
+manifest test-split hashes stay as stored. Decisions are appended atomically to
+`review_decisions.jsonl` and survive reruns: verified and edited items stay in tuning, rejected
+items stay out, and raw candidates are not re-injected. Directories whose manifest is marked
+sealed/final are refused in this mode. `eval-review --final` is unchanged: it reviews both splits,
+including sealed test data, and still requires the explicit `--final` flag.
 
 ## Biases and current inventory
 
