@@ -10,8 +10,7 @@ import httpx
 from docspilot.core.config import get_settings
 from docspilot.core.qdrant import create_qdrant_client
 from docspilot.eval.dataset import load_jsonl, write_counts
-from docspilot.eval.generation import run_generation, write_methodology_counts
-from docspilot.eval.review import review_dataset
+from docspilot.eval.review import review_dataset, review_tuning_only
 from docspilot.retrieval.collections import STRATEGIES, resolve_sources
 from docspilot.retrieval.components import (
     BasicQueryRewriter,
@@ -112,9 +111,18 @@ def main() -> None:
     generation_parser.add_argument("--batch-size", type=int, default=5)
     generation_parser.add_argument("--seed", type=int, default=42)
     generation_parser.add_argument("--confirm", action="store_true")
+    prepare_parser = subparsers.add_parser(
+        "eval-prepare", help="prepare a provisional review dataset from saved candidates"
+    )
+    prepare_parser.add_argument("--dataset-root", type=Path)
+    prepare_parser.add_argument("--corpus-cache", type=Path)
+    prepare_parser.add_argument("--rebuild-to", type=Path)
     review_parser = subparsers.add_parser("eval-review", help="manually verify dataset items")
     review_parser.add_argument("--reviewer", required=True)
-    review_parser.add_argument("--final", action="store_true")
+    review_mode = review_parser.add_mutually_exclusive_group()
+    review_mode.add_argument("--final", action="store_true")
+    review_mode.add_argument("--tuning-only", action="store_true")
+    review_parser.add_argument("--dataset-dir", type=Path)
     stats_parser = subparsers.add_parser(
         "eval-dataset-stats", help="regenerate dataset inventory counts from JSONL"
     )
@@ -140,6 +148,8 @@ def main() -> None:
             parser.error("--batch-size must be positive")
         root = _repository_root()
         try:
+            from docspilot.eval.generation import run_generation
+
             run_generation(
                 settings=get_settings(),
                 pins_path=root / "evals" / "datasets" / "corpus-pins.yaml",
@@ -153,16 +163,54 @@ def main() -> None:
         except (RuntimeError, ValueError, FileNotFoundError) as error:
             print(f"Dataset generation stopped: {error}", file=sys.stderr)
             raise SystemExit(2) from error
-    elif args.command == "eval-review":
+    elif args.command == "eval-prepare":
         root = _repository_root()
+        dataset_root = args.dataset_root or root / "evals" / "datasets"
+        corpus_cache = args.corpus_cache or root / ".data" / "eval-corpora"
         try:
-            review_dataset(
-                dataset_dir=root / "evals" / "datasets",
-                corpus_cache=root / ".data" / "eval-corpora",
-                pins_path=root / "evals" / "datasets" / "corpus-pins.yaml",
-                reviewer=args.reviewer,
-                final=args.final,
+            from docspilot.eval.prepare import prepare_dataset
+
+            destination, manifest = prepare_dataset(
+                dataset_root=dataset_root,
+                corpus_cache=corpus_cache,
+                rebuild_to=args.rebuild_to,
+                embedding_model=get_settings().embedding_model,
             )
+        except (FileExistsError, FileNotFoundError, RuntimeError, ValueError) as error:
+            print(f"Dataset prepare stopped: {error}", file=sys.stderr)
+            raise SystemExit(2) from error
+        print(f"Prepared provisional review data: {destination}")
+        print(json.dumps(manifest["counts"], sort_keys=True))
+        print(f"Current minimums would be met: {manifest['current_minimums']['would_be_met']}")
+    elif args.command == "eval-review":
+        if not args.final and not args.tuning_only:
+            parser.error(
+                "eval-review requires either --tuning-only (provisional tuning review) "
+                "or --final (sealed full review including test data)"
+            )
+        if args.tuning_only and args.dataset_dir is None:
+            parser.error(
+                "eval-review --tuning-only requires --dataset-dir pointing at a "
+                "provisional prepared directory; it does not default to the official dataset"
+            )
+        root = _repository_root()
+        dataset_dir = args.dataset_dir or root / "evals" / "datasets"
+        try:
+            if args.tuning_only:
+                review_tuning_only(
+                    dataset_dir=dataset_dir,
+                    corpus_cache=root / ".data" / "eval-corpora",
+                    pins_path=dataset_dir / "corpus-pins.yaml",
+                    reviewer=args.reviewer,
+                )
+            else:
+                review_dataset(
+                    dataset_dir=dataset_dir,
+                    corpus_cache=root / ".data" / "eval-corpora",
+                    pins_path=dataset_dir / "corpus-pins.yaml",
+                    reviewer=args.reviewer,
+                    final=args.final,
+                )
         except (PermissionError, RuntimeError, ValueError, FileNotFoundError) as error:
             print(f"Dataset review stopped: {error}", file=sys.stderr)
             raise SystemExit(2) from error
@@ -176,6 +224,8 @@ def main() -> None:
             *load_jsonl(dataset_dir / "test.jsonl", final=args.final),
         ]
         counts = write_counts(dataset_dir, items)
+        from docspilot.eval.generation import write_methodology_counts
+
         write_methodology_counts(root / "docs" / "eval-methodology.md", items)
         print(json.dumps(counts, indent=2, sort_keys=True))
 

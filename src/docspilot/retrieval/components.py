@@ -33,9 +33,10 @@ class QueryRewriter(Protocol):
 class SentenceTransformerEmbedder:
     """Embed text with the configured local Sentence Transformers model."""
 
-    def __init__(self, model_name: str) -> None:
+    def __init__(self, model_name: str, *, local_files_only: bool = False) -> None:
         library: Any = import_module("sentence_transformers")
-        self._model: Any = library.SentenceTransformer(model_name)
+        model_kwargs = {"local_files_only": True} if local_files_only else {}
+        self._model: Any = library.SentenceTransformer(model_name, **model_kwargs)
         dimension = self._model.get_sentence_embedding_dimension()
         if dimension is None:
             raise ValueError(f"Embedding model {model_name!r} does not expose its vector dimension")
