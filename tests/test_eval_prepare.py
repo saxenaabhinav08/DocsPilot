@@ -422,7 +422,7 @@ def test_real_prepared_directory_passes_tuning_guard_without_test_file_access(
                 AssertionError("tuning loader must not run for altered metadata")
             ),
         )
-        with pytest.raises(PermissionError, match="valid provisional metadata"):
+        with pytest.raises(PermissionError, match="create a new dataset version"):
             review.review_tuning_only(
                 dataset_dir=destination,
                 corpus_cache=tmp_path / "corpora",

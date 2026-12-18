@@ -15,7 +15,6 @@ from docspilot.eval.dataset import (
     file_sha256,
     force_unverified_unanswerables_to_tuning,
     load_jsonl,
-    refresh_finalized_manifest,
     stratified_review_order,
     triage_status,
     verify_finalized_manifest,
@@ -25,6 +24,11 @@ from docspilot.eval.dataset import (
 
 _SEALED_STATUS_VALUES = frozenset({"sealed", "final"})
 _PROVISIONAL_NOTICE = "provisional: not finalized, minimums not applied"
+_FINAL_DATASET_IMMUTABLE = (
+    "Finalized dataset versions are immutable; create a new dataset version for corrections. "
+    "For example, run `uv run docspilot eval-prepare --dataset-root evals/datasets "
+    "--rebuild-to evals/datasets/prepared/correction-v2`, then review and promote that new version."
+)
 
 
 def update_header_hashes(dataset_dir: Path) -> DatasetHeader:
@@ -467,7 +471,6 @@ def _persist(
     update_header_hashes(dataset_dir)
     all_items = [*by_split["tuning"], *by_split["test"]]
     write_counts(dataset_dir, all_items)
-    refresh_finalized_manifest(dataset_dir)
     from docspilot.eval.generation import write_methodology_counts
 
     write_methodology_counts(dataset_dir.parent.parent / "docs" / "eval-methodology.md", all_items)
@@ -503,7 +506,12 @@ def review_dataset(
     header_path = dataset_dir / "header.json"
     if not header_path.exists():
         raise FileNotFoundError("Dataset is not generated yet; run eval-generate first.")
-    verify_finalized_manifest(dataset_dir)
+    try:
+        is_sealed = verify_finalized_manifest(dataset_dir)
+    except ValueError as error:
+        raise PermissionError(_FINAL_DATASET_IMMUTABLE) from error
+    if is_sealed:
+        raise PermissionError(_FINAL_DATASET_IMMUTABLE)
     header = DatasetHeader.model_validate_json(header_path.read_text(encoding="utf-8"))
     for filename, expected in header.files.items():
         actual = file_sha256(dataset_dir / filename)
@@ -603,10 +611,7 @@ def review_tuning_only(
     if not reviewer.strip():
         raise ValueError("Reviewer name must not be empty")
     if _dataset_is_sealed(dataset_dir):
-        raise PermissionError(
-            "Dataset directory is sealed/final or lacks valid provisional metadata; "
-            "tuning-only review is refused. Pass --final to review a sealed dataset."
-        )
+        raise PermissionError(_FINAL_DATASET_IMMUTABLE)
     header_path = dataset_dir / "header.json"
     if not header_path.exists():
         raise FileNotFoundError("Dataset is not generated yet; run eval-prepare first.")

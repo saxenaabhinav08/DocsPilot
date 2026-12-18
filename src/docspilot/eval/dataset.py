@@ -814,11 +814,11 @@ def calculate_seal_hash(manifest: Mapping[str, object]) -> str:
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
-def verify_finalized_manifest(dataset_dir: Path) -> None:
-    """Validate file hashes and the seal when this directory has a finalized manifest."""
+def verify_finalized_manifest(dataset_dir: Path) -> bool:
+    """Validate a finalized manifest and report whether the dataset is sealed."""
     manifest_path = dataset_dir / "manifest.json"
     if not manifest_path.is_file():
-        return
+        return False
     try:
         manifest_value = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -829,9 +829,25 @@ def verify_finalized_manifest(dataset_dir: Path) -> None:
         manifest_value.get("manifest_type") == "finalized"
         or manifest_value.get("sealed") is True
         or manifest_value.get("finalized") is True
+        or manifest_value.get("status") in ("sealed", "final")
     )
     if not is_final:
-        return
+        if any(
+            key in manifest_value
+            for key in (
+                "seal_hash",
+                "manifest_type",
+                "status",
+                "source_fingerprint",
+                "source_files",
+                "source_review_decision_fingerprint",
+                "verification_counts",
+                "exclusions",
+                "split",
+            )
+        ):
+            raise ValueError("Dataset manifest has unrecognized finalization metadata")
+        return False
     required = {
         "manifest_version",
         "manifest_type",
@@ -961,60 +977,7 @@ def verify_finalized_manifest(dataset_dir: Path) -> None:
         or split_metadata.get("actual_test_fraction") != len(test) / len(all_items)
     ):
         raise ValueError("Final dataset split metadata does not match its item files")
-
-
-def refresh_finalized_manifest(dataset_dir: Path) -> None:
-    """Refresh hashes, counts, review history, and seal after a final review action."""
-    manifest_path = dataset_dir / "manifest.json"
-    if not manifest_path.is_file():
-        return
-    manifest_value = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest_value, dict) or manifest_value.get("manifest_type") != "finalized":
-        return
-    tuning = load_jsonl(dataset_dir / "tuning.jsonl")
-    test = load_jsonl(dataset_dir / "test.jsonl", final=True)
-    all_items = [*tuning, *test]
-    counts = count_items(all_items)
-    file_names = manifest_value.get("files")
-    if not isinstance(file_names, dict):
-        raise ValueError("Final dataset manifest files field is invalid")
-    manifest_value["files"] = {name: file_sha256(dataset_dir / name) for name in sorted(file_names)}
-    manifest_value["counts"] = counts
-    manifest_value["verification_counts"] = {
-        "verified": counts["verified"],
-        "unverified": counts["unverified"],
-        "verified_answerable": sum(item.verified and item.answerable for item in all_items),
-        "verified_unanswerable": sum(item.verified and not item.answerable for item in all_items),
-    }
-    split = manifest_value.get("split")
-    if not isinstance(split, dict):
-        raise ValueError("Final dataset manifest split field is invalid")
-    split.update(
-        {
-            "tuning_count": len(tuning),
-            "test_count": len(test),
-            "actual_test_fraction": len(test) / len(all_items) if all_items else 0.0,
-        }
-    )
-    decision_path = dataset_dir / "review_decisions.jsonl"
-    decision_bytes = decision_path.read_bytes() if decision_path.is_file() else b""
-    decisions = [
-        json.loads(line) for line in decision_bytes.decode("utf-8").splitlines() if line.strip()
-    ]
-    manifest_value["review"] = {
-        "decision_fingerprint": hashlib.sha256(decision_bytes).hexdigest(),
-        "decision_count": len(decisions),
-        "reviewers": sorted({str(record["reviewer"]) for record in decisions}),
-    }
-    manifest_value.pop("seal_hash", None)
-    manifest_value["seal_hash"] = calculate_seal_hash(manifest_value)
-    temporary = manifest_path.with_name(manifest_path.name + ".tmp")
-    temporary.write_text(
-        json.dumps(manifest_value, sort_keys=True, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(manifest_path)
-    verify_finalized_manifest(dataset_dir)
+    return True
 
 
 def _validate_section_isolation(tuning: Sequence[DatasetItem], test: Sequence[DatasetItem]) -> None:

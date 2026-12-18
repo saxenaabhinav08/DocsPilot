@@ -418,10 +418,10 @@ def test_tampered_final_data_file_is_detected(tmp_path: Path) -> None:
         verify_finalized_manifest(output)
 
 
-def test_published_dataset_loads_through_split_loader_and_final_review(
+def test_published_dataset_loads_but_final_review_refuses_to_modify_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Final outputs are readable through existing loaders and review(final=True)."""
+    """Final outputs load normally, while final review leaves the sealed version unchanged."""
     source = _write_provisional(tmp_path / "source", _fixture_items())
     output_dir = tmp_path / "final" / "m4a-reviewed-1"
     promotion.promote_dataset(
@@ -433,40 +433,79 @@ def test_published_dataset_loads_through_split_loader_and_final_review(
     assert load_split(output_dir, "tuning")
     test_items = load_split(output_dir, "test", final=True)
     assert test_items and all(item.verified for item in test_items)
+    before = {path.name: path.read_bytes() for path in output_dir.iterdir() if path.is_file()}
     corpus = _fixture_corpus()
     monkeypatch.setattr(review, "load_pinned_corpus", lambda *args, **kwargs: corpus)
-    review.review_dataset(
-        dataset_dir=output_dir,
-        corpus_cache=tmp_path,
-        pins_path=output_dir / "corpus-pins.yaml",
-        reviewer="Fixture reviewer",
-        final=True,
-        input_fn=lambda _: "q",
-        output=lambda _: None,
-    )
+    with pytest.raises(PermissionError, match="create a new dataset version"):
+        review.review_dataset(
+            dataset_dir=output_dir,
+            corpus_cache=tmp_path,
+            pins_path=output_dir / "corpus-pins.yaml",
+            reviewer="Fixture reviewer",
+            final=True,
+            input_fn=lambda _: "q",
+            output=lambda _: None,
+        )
+    after = {path.name: path.read_bytes() for path in output_dir.iterdir() if path.is_file()}
+    assert after == before
 
 
-def test_final_review_refreshes_manifest_after_a_human_decision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("action", "follow_up"),
+    [("a", "q"), ("e", json.dumps({"reference_answer": "Corrected answer."})), ("r", "q")],
+)
+def test_finalized_dataset_review_cannot_change_a_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    follow_up: str,
 ) -> None:
-    """The existing final review flow maintains the seal after its accepted decision."""
-    source = _write_provisional(tmp_path, _fixture_items())
-    output = tmp_path / "final" / "m4a-reviewed-1"
+    """Accept, edit, and reject are refused for a promoted dataset version."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output_dir = tmp_path / "final" / "m4a-reviewed-1"
     promotion.promote_dataset(
-        source_dir=source, output_dir=output, dataset_version=output.name, apply=True
+        source_dir=source,
+        output_dir=output_dir,
+        dataset_version=output_dir.name,
+        apply=True,
     )
+    before = {path.name: path.read_bytes() for path in output_dir.iterdir() if path.is_file()}
     corpus = _fixture_corpus()
     monkeypatch.setattr(review, "load_pinned_corpus", lambda *args, **kwargs: corpus)
-    review.review_dataset(
-        dataset_dir=output,
-        corpus_cache=tmp_path,
-        pins_path=output / "corpus-pins.yaml",
-        reviewer="Second reviewer",
-        final=True,
-        input_fn=lambda _: "a",
-        output=lambda _: None,
+    actions = iter([action, follow_up, "q"])
+    with pytest.raises(PermissionError, match="create a new dataset version"):
+        review.review_dataset(
+            dataset_dir=output_dir,
+            corpus_cache=tmp_path,
+            pins_path=output_dir / "corpus-pins.yaml",
+            reviewer="Fixture reviewer",
+            final=True,
+            input_fn=lambda _: next(actions),
+            output=lambda _: None,
+        )
+    after = {path.name: path.read_bytes() for path in output_dir.iterdir() if path.is_file()}
+    assert after == before
+
+
+def test_tuning_only_review_explains_how_to_correct_finalized_version(tmp_path: Path) -> None:
+    """Tuning-only mode clearly directs corrections to a new version."""
+    source = _write_provisional(tmp_path, _fixture_items())
+    output_dir = tmp_path / "final" / "m4a-reviewed-1"
+    promotion.promote_dataset(
+        source_dir=source,
+        output_dir=output_dir,
+        dataset_version=output_dir.name,
+        apply=True,
     )
-    verify_finalized_manifest(output)
+    with pytest.raises(PermissionError, match="create a new dataset version"):
+        review.review_tuning_only(
+            dataset_dir=output_dir,
+            corpus_cache=tmp_path,
+            pins_path=output_dir / "corpus-pins.yaml",
+            reviewer="Fixture reviewer",
+            input_fn=lambda _: "q",
+            output=lambda _: None,
+        )
 
 
 def test_atomic_publication_failure_cleans_staging(

@@ -23,8 +23,10 @@
   complete manifest object with only the `seal_hash` key omitted. This avoids a circular hash.
   The header continues to hash `tuning.jsonl` and `test.jsonl`. Loaders and final review verify
   file hashes, manifest metadata, counts, verification state, split membership, and the seal.
-  Final review refreshes the manifest after a human decision. This is an integrity checksum, not
-  a keyed signature against deliberate rewriting of both data and hashes.
+  Published final datasets are immutable through the review CLI. Corrections require preparing,
+  reviewing, and promoting a new dataset version; the existing version's hashes and seal are
+  never refreshed. This is an integrity checksum, not a keyed signature against deliberate
+  rewriting of both data and hashes.
 - Alternatives: rerun generation finalization was rejected because it discards human edits and
   uses raw candidates; editing the provisional directory in place was rejected because it risks
   reviewed data; moving individual unverified records to tuning after splitting was rejected
