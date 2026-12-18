@@ -49,6 +49,23 @@ create another review copy while preserving existing review decisions. Review a 
 `eval-review --tuning-only --dataset-dir <prepared-dir>` (the prepared path is required; it does
 not default to the official dataset root).
 
+After reviewing a prepared directory, this command makes a read-only promotion plan:
+
+```powershell
+uv run docspilot eval-promote --source-dir evals/datasets/prepared/<prepared-version> --output-dir evals/datasets/<dataset-version> --dataset-version <dataset-version> --seed 42
+```
+
+The plan reports counts before and after exclusions, threshold failures, and the section-safe
+realized split. It always excludes candidate `9c3c8721ccc37b35b4dc` because its saved reference
+answer contains claims unsupported by its evidence; use repeatable `--exclude-id <item-id>` for
+additional exclusions. The command publishes nothing unless `--apply` is supplied. Publication
+requires at least 200 eligible items, 60 total human-verified items, and 40 human-verified
+unanswerable items. Every item in test must be verified, and connected evidence sections stay
+together. If those constraints leave no test items, promotion is refused. Output is written to a
+new directory; the source review copy is retained. The final manifest seals output file hashes and
+records source and decision provenance. Its seal uses SHA-256 over canonical manifest JSON with
+the `seal_hash` field omitted.
+
 ## Corpus and splits
 
 `evals/datasets/corpus-pins.yaml` records each source repository's full commit SHA, upstream

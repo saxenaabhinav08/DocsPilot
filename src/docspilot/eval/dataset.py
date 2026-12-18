@@ -8,7 +8,7 @@ import math
 import random
 import re
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict
@@ -626,9 +626,13 @@ def item_matches_chunk(item: DatasetItem, chunk: Chunk) -> bool:
 
 
 def split_by_section(
-    items: Sequence[DatasetItem], *, seed: int, test_fraction: float = 0.3
+    items: Sequence[DatasetItem],
+    *,
+    seed: int,
+    test_fraction: float = 0.3,
+    test_group_eligible: Callable[[Sequence[DatasetItem]], bool] | None = None,
 ) -> list[DatasetItem]:
-    """Assign complete source-document sections to stratified tuning/test splits."""
+    """Assign whole document groups to splits, optionally restricting test-eligible groups."""
     if not 0 < test_fraction < 1:
         raise ValueError("test_fraction must be between zero and one")
     parent: dict[tuple[str, str, tuple[str, ...]], tuple[str, str, tuple[str, ...]]] = {}
@@ -677,7 +681,13 @@ def split_by_section(
         for stratum, count in strata_counts.items()
     }
     rng = random.Random(seed)
-    group_entries = list(groups.items())
+    group_entries = [
+        (key, group)
+        for key, group in groups.items()
+        if test_group_eligible is None or test_group_eligible(group)
+    ]
+    if not group_entries:
+        return [item.model_copy(update={"split": "tuning"}) for item in items]
     rng.shuffle(group_entries)
     target_total = max(1, round(len(items) * test_fraction), sum(targets.values()))
     assigned: set[tuple[str, str, tuple[str, ...]]] = set()
@@ -778,6 +788,7 @@ def load_split(dataset_dir: Path, split: Split, *, final: bool = False) -> list[
     """Load one split, keeping the test split sealed unless explicitly authorized."""
     if split == "test" and not final:
         raise PermissionError("The sealed test split requires the explicit --final flag.")
+    verify_finalized_manifest(dataset_dir)
     header_path = dataset_dir / "header.json"
     if not header_path.exists():
         raise FileNotFoundError(f"Dataset header is missing: {header_path}")
@@ -788,6 +799,239 @@ def load_split(dataset_dir: Path, split: Split, *, final: bool = False) -> list[
     if expected is None or file_sha256(path) != expected:
         raise ValueError(f"Dataset hash mismatch for {filename}; restore the sealed file.")
     return load_jsonl(path, final=final)
+
+
+def canonical_json_bytes(value: object) -> bytes:
+    """Serialize JSON deterministically for fingerprints and seals."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+def calculate_seal_hash(manifest: Mapping[str, object]) -> str:
+    """Hash finalized manifest metadata while excluding its self-referential seal field."""
+    payload = {key: value for key, value in manifest.items() if key != "seal_hash"}
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def verify_finalized_manifest(dataset_dir: Path) -> None:
+    """Validate file hashes and the seal when this directory has a finalized manifest."""
+    manifest_path = dataset_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return
+    try:
+        manifest_value = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError("Final dataset manifest is unreadable or malformed") from error
+    if not isinstance(manifest_value, dict):
+        raise ValueError("Final dataset manifest must be a JSON object")
+    is_final = (
+        manifest_value.get("manifest_type") == "finalized"
+        or manifest_value.get("sealed") is True
+        or manifest_value.get("finalized") is True
+    )
+    if not is_final:
+        return
+    required = {
+        "manifest_version",
+        "manifest_type",
+        "status",
+        "sealed",
+        "finalized",
+        "dataset_version",
+        "source_fingerprint",
+        "source_files",
+        "source_review_decision_fingerprint",
+        "source_review_decision_count",
+        "review",
+        "counts",
+        "verification_counts",
+        "exclusions",
+        "split",
+        "files",
+        "seal_hash",
+    }
+    if (
+        not required.issubset(manifest_value)
+        or manifest_value.get("manifest_version") != "1.0"
+        or manifest_value.get("manifest_type") != "finalized"
+        or manifest_value.get("status") != "sealed"
+        or manifest_value.get("sealed") is not True
+        or manifest_value.get("finalized") is not True
+        or not isinstance(manifest_value.get("files"), dict)
+        or not isinstance(manifest_value.get("seal_hash"), str)
+    ):
+        raise ValueError("Final dataset manifest metadata is incomplete or unrecognized")
+    if calculate_seal_hash(manifest_value) != manifest_value["seal_hash"]:
+        raise ValueError("Final dataset manifest seal hash mismatch")
+    source_files = manifest_value.get("source_files")
+    if (
+        not isinstance(source_files, dict)
+        or any(
+            not isinstance(name, str) or not isinstance(digest, str) or len(digest) != 64
+            for name, digest in source_files.items()
+        )
+        or hashlib.sha256(canonical_json_bytes(source_files)).hexdigest()
+        != manifest_value.get("source_fingerprint")
+        or source_files.get("review_decisions.jsonl")
+        != manifest_value.get("source_review_decision_fingerprint")
+    ):
+        raise ValueError("Final dataset source fingerprint metadata is invalid")
+    file_hashes = manifest_value["files"]
+    assert isinstance(file_hashes, dict)
+    expected_names = set(file_hashes)
+    if not {"tuning.jsonl", "test.jsonl", "header.json", "counts.json"}.issubset(expected_names):
+        raise ValueError("Final dataset manifest is missing required file hashes")
+    actual_names = {path.name for path in dataset_dir.iterdir()}
+    if actual_names != expected_names | {"manifest.json"} or any(
+        not (dataset_dir / name).is_file() for name in actual_names
+    ):
+        raise ValueError("Final dataset directory contents do not match its manifest")
+    for name, expected_hash in file_hashes.items():
+        if (
+            not isinstance(name, str)
+            or Path(name).name != name
+            or name in {"", ".", "..", "manifest.json"}
+            or not isinstance(expected_hash, str)
+            or len(expected_hash) != 64
+        ):
+            raise ValueError("Final dataset manifest contains an invalid file entry")
+        path = dataset_dir / name
+        try:
+            actual_hash = file_sha256(path)
+        except OSError as error:
+            raise ValueError(f"Final dataset file is missing: {name}") from error
+        if actual_hash != expected_hash:
+            raise ValueError(f"Final dataset file hash mismatch: {name}")
+    try:
+        header = DatasetHeader.model_validate_json((dataset_dir / "header.json").read_text())
+    except (OSError, ValueError) as error:
+        raise ValueError("Final dataset header is invalid") from error
+    if header.dataset_version != manifest_value.get("dataset_version"):
+        raise ValueError("Final dataset version does not match its manifest")
+    for filename in ("tuning.jsonl", "test.jsonl"):
+        if header.files.get(filename) != file_hashes.get(filename):
+            raise ValueError(f"Final dataset header hash mismatch: {filename}")
+    tuning = load_jsonl(dataset_dir / "tuning.jsonl")
+    test = load_jsonl(dataset_dir / "test.jsonl", final=True)
+    all_items = [*tuning, *test]
+    if not tuning or not test:
+        raise ValueError("Final dataset must have nonempty tuning and test splits")
+    if any(item.split != "tuning" for item in tuning) or any(item.split != "test" for item in test):
+        raise ValueError("Final dataset item split labels do not match their files")
+    if any(not item.verified for item in test):
+        raise ValueError("Final dataset test split contains an unverified item")
+    ids = [item.id for item in all_items]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Final dataset contains duplicate item IDs")
+    _validate_section_isolation(tuning, test)
+    if manifest_value.get("counts") != count_items(all_items):
+        raise ValueError("Final dataset counts do not match its item files")
+    try:
+        counts_file = json.loads((dataset_dir / "counts.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError("Final dataset counts file is invalid") from error
+    if counts_file != manifest_value["counts"]:
+        raise ValueError("Final dataset counts file does not match its manifest")
+    review_metadata = manifest_value.get("review")
+    decision_path = dataset_dir / "review_decisions.jsonl"
+    decision_bytes = decision_path.read_bytes() if decision_path.is_file() else b""
+    decision_lines = [line for line in decision_bytes.splitlines() if line.strip()]
+    if (
+        not isinstance(review_metadata, dict)
+        or review_metadata.get("decision_fingerprint") != hashlib.sha256(decision_bytes).hexdigest()
+        or review_metadata.get("decision_count") != len(decision_lines)
+    ):
+        raise ValueError("Final dataset review metadata does not match its decision log")
+    verification = manifest_value.get("verification_counts")
+    expected_verification = {
+        "verified": sum(item.verified for item in all_items),
+        "unverified": sum(not item.verified for item in all_items),
+        "verified_answerable": sum(item.verified and item.answerable for item in all_items),
+        "verified_unanswerable": sum(item.verified and not item.answerable for item in all_items),
+    }
+    if verification != expected_verification:
+        raise ValueError("Final dataset verification counts do not match its item files")
+    split_metadata = manifest_value.get("split")
+    if (
+        not isinstance(split_metadata, dict)
+        or split_metadata.get("seed") != header.seed
+        or split_metadata.get("tuning_count") != len(tuning)
+        or split_metadata.get("test_count") != len(test)
+        or split_metadata.get("actual_test_fraction") != len(test) / len(all_items)
+    ):
+        raise ValueError("Final dataset split metadata does not match its item files")
+
+
+def refresh_finalized_manifest(dataset_dir: Path) -> None:
+    """Refresh hashes, counts, review history, and seal after a final review action."""
+    manifest_path = dataset_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return
+    manifest_value = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest_value, dict) or manifest_value.get("manifest_type") != "finalized":
+        return
+    tuning = load_jsonl(dataset_dir / "tuning.jsonl")
+    test = load_jsonl(dataset_dir / "test.jsonl", final=True)
+    all_items = [*tuning, *test]
+    counts = count_items(all_items)
+    file_names = manifest_value.get("files")
+    if not isinstance(file_names, dict):
+        raise ValueError("Final dataset manifest files field is invalid")
+    manifest_value["files"] = {name: file_sha256(dataset_dir / name) for name in sorted(file_names)}
+    manifest_value["counts"] = counts
+    manifest_value["verification_counts"] = {
+        "verified": counts["verified"],
+        "unverified": counts["unverified"],
+        "verified_answerable": sum(item.verified and item.answerable for item in all_items),
+        "verified_unanswerable": sum(item.verified and not item.answerable for item in all_items),
+    }
+    split = manifest_value.get("split")
+    if not isinstance(split, dict):
+        raise ValueError("Final dataset manifest split field is invalid")
+    split.update(
+        {
+            "tuning_count": len(tuning),
+            "test_count": len(test),
+            "actual_test_fraction": len(test) / len(all_items) if all_items else 0.0,
+        }
+    )
+    decision_path = dataset_dir / "review_decisions.jsonl"
+    decision_bytes = decision_path.read_bytes() if decision_path.is_file() else b""
+    decisions = [
+        json.loads(line) for line in decision_bytes.decode("utf-8").splitlines() if line.strip()
+    ]
+    manifest_value["review"] = {
+        "decision_fingerprint": hashlib.sha256(decision_bytes).hexdigest(),
+        "decision_count": len(decisions),
+        "reviewers": sorted({str(record["reviewer"]) for record in decisions}),
+    }
+    manifest_value.pop("seal_hash", None)
+    manifest_value["seal_hash"] = calculate_seal_hash(manifest_value)
+    temporary = manifest_path.with_name(manifest_path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(manifest_value, sort_keys=True, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(manifest_path)
+    verify_finalized_manifest(dataset_dir)
+
+
+def _validate_section_isolation(tuning: Sequence[DatasetItem], test: Sequence[DatasetItem]) -> None:
+    """Reject shared evidence section groups across finalized splits."""
+    section_splits: dict[tuple[str, str, tuple[str, ...]], set[str]] = defaultdict(set)
+    for split_name, items in (("tuning", tuning), ("test", test)):
+        for item in items:
+            sections = {
+                (evidence.source, evidence.url, tuple(evidence.heading_path))
+                for evidence in item.gold_evidence
+            }
+            if not sections:
+                sections = {(item.source, f"unanswerable:{item.id}", ())}
+            for section in sections:
+                section_splits[section].add(split_name)
+    if any(len(splits) > 1 for splits in section_splits.values()):
+        raise ValueError("Final dataset has source-document section leakage across splits")
 
 
 def file_sha256(path: Path) -> str:

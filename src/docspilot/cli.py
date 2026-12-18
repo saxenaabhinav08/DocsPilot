@@ -117,6 +117,17 @@ def main() -> None:
     prepare_parser.add_argument("--dataset-root", type=Path)
     prepare_parser.add_argument("--corpus-cache", type=Path)
     prepare_parser.add_argument("--rebuild-to", type=Path)
+    promote_parser = subparsers.add_parser(
+        "eval-promote", help="plan or publish a final dataset from reviewed provisional data"
+    )
+    promote_parser.add_argument("--source-dir", type=Path, required=True)
+    promote_parser.add_argument("--output-dir", type=Path, required=True)
+    promote_parser.add_argument("--dataset-version", required=True)
+    promote_parser.add_argument("--seed", type=int, default=42)
+    promote_parser.add_argument("--exclude-id", action="append", default=[])
+    promote_parser.add_argument(
+        "--apply", action="store_true", help="atomically publish after all validation passes"
+    )
     review_parser = subparsers.add_parser("eval-review", help="manually verify dataset items")
     review_parser.add_argument("--reviewer", required=True)
     review_mode = review_parser.add_mutually_exclusive_group()
@@ -182,6 +193,28 @@ def main() -> None:
         print(f"Prepared provisional review data: {destination}")
         print(json.dumps(manifest["counts"], sort_keys=True))
         print(f"Current minimums would be met: {manifest['current_minimums']['would_be_met']}")
+    elif args.command == "eval-promote":
+        try:
+            from docspilot.eval.promotion import promote_dataset
+
+            plan = promote_dataset(
+                source_dir=args.source_dir,
+                output_dir=args.output_dir,
+                dataset_version=args.dataset_version,
+                seed=args.seed,
+                exclude_ids=tuple(args.exclude_id),
+                apply=args.apply,
+            )
+        except (FileExistsError, FileNotFoundError, RuntimeError, ValueError) as error:
+            print(f"Dataset promotion stopped: {error}", file=sys.stderr)
+            raise SystemExit(2) from error
+        print(json.dumps(plan.summary(), sort_keys=True, indent=2))
+        if args.apply:
+            print(f"Published finalized dataset: {plan.output_dir}")
+        elif plan.eligible:
+            print("Dry run only; pass --apply to publish.")
+        else:
+            print("Dry run only; promotion is blocked by the reported thresholds.")
     elif args.command == "eval-review":
         if not args.final and not args.tuning_only:
             parser.error(

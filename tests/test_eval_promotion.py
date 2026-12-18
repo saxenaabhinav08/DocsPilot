@@ -1,0 +1,560 @@
+"""Temporary-fixture tests for reviewed dataset promotion and sealing."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from docspilot.eval import promotion, review
+from docspilot.eval.dataset import (
+    CandidatePayload,
+    CorpusPin,
+    DatasetHeader,
+    DatasetItem,
+    GeneratedWith,
+    GoldEvidence,
+    corpus_version,
+    file_sha256,
+    load_split,
+    make_item,
+    verify_finalized_manifest,
+    write_jsonl,
+)
+
+EXCLUDED_ID = "9c3c8721ccc37b35b4dc"
+FIXTURE_TIME = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def _fixture_items(
+    *, total: int = 210, verified_unanswerable: int = 50, unverified_answerable: int = 10
+) -> list[DatasetItem]:
+    """Create review state with enough verified items and independent section groups."""
+    pin = CorpusPin(
+        repo="https://example.invalid/docs.git",
+        docs_path="docs",
+        base_url="https://docs.example",
+        version="v1",
+        license="MIT",
+        commit="a" * 40,
+    )
+    version = corpus_version({"fastapi": pin})
+    generated = GeneratedWith(provider="fixture", model="fixture", prompt_hash="a" * 64)
+    result: list[DatasetItem] = []
+    for index in range(total):
+        is_unanswerable = index >= total - verified_unanswerable
+        answerable = not is_unanswerable
+        item_id = EXCLUDED_ID if index == 0 else f"fixture-{index:04d}"
+        evidence = (
+            [
+                GoldEvidence(
+                    source="fastapi",
+                    url=f"https://docs.example/page-{index}",
+                    heading_path=[f"Section {index}"],
+                    quote=f"Fixture evidence for item {index}.",
+                )
+            ]
+            if answerable
+            else []
+        )
+        item = make_item(
+            CandidatePayload(
+                question=f"How does FastAPI handle fixture behavior number {index}?",
+                gold_evidence=evidence,
+                reference_answer=f"Fixture reference {index}." if answerable else "",
+            ),
+            source="fastapi",
+            category="factual_lookup" if answerable else "unanswerable",
+            answerable=answerable,
+            generated_with=generated,
+            corpus_version_value=version,
+        ).model_copy(update={"id": item_id, "split": "tuning"})
+        answerable_count = total - verified_unanswerable
+        should_verify = is_unanswerable or (
+            answerable and index < answerable_count - unverified_answerable
+        )
+        if should_verify:
+            item = item.model_copy(
+                update={"verified": True, "verified_by": "Reviewer", "verified_at": FIXTURE_TIME}
+            )
+        if index == 1:
+            item = item.model_copy(update={"reference_answer": "Human-edited reference."})
+        result.append(item)
+    return result
+
+
+def _write_provisional(root: Path, items: list[DatasetItem]) -> Path:
+    """Write a prepare-shaped provisional directory, entirely under a test temporary path."""
+    source = root / "provisional"
+    source.mkdir(parents=True)
+    pin = CorpusPin(
+        repo="https://example.invalid/docs.git",
+        docs_path="docs",
+        base_url="https://docs.example",
+        version="v1",
+        license="MIT",
+        commit="a" * 40,
+    )
+    pins = {"fastapi": pin}
+    raw = [
+        item.model_copy(update={"verified": False, "verified_by": None, "verified_at": None})
+        for item in items
+    ]
+    write_jsonl(source / "raw_candidates.jsonl", raw)
+    write_jsonl(source / "tuning.jsonl", items)
+    write_jsonl(source / "test.jsonl", [])
+    (source / "corpus-pins.yaml").write_text(
+        yaml.safe_dump({"sources": {"fastapi": pin.model_dump(mode="json")}}), encoding="utf-8"
+    )
+    (source / "filter_report.json").write_text(
+        json.dumps({"input_count": len(raw), "dropped": {}, "output_count": len(items)}),
+        encoding="utf-8",
+    )
+    triage = [
+        {"id": item.id, "status": "screen_passed", "rare_terms": [], "top_pages": []}
+        for item in items
+        if not item.answerable
+    ]
+    (source / "unanswerable_triage.jsonl").write_text(
+        "".join(json.dumps(record, sort_keys=True) + "\n" for record in triage), encoding="utf-8"
+    )
+    decisions = []
+    for item in items:
+        if item.verified:
+            assert item.verified_at is not None
+            decisions.append(
+                {
+                    "id": item.id,
+                    "action": "edited" if item.id == items[1].id else "accepted",
+                    "reviewer": item.verified_by,
+                    "reviewed_at": item.verified_at.isoformat(),
+                }
+            )
+    (source / "review_decisions.jsonl").write_text(
+        "".join(json.dumps(record, sort_keys=True) + "\n" for record in decisions),
+        encoding="utf-8",
+    )
+    header = DatasetHeader(
+        schema_version="1.0",
+        dataset_version="m4a-prepared-1",
+        corpus_version=corpus_version(pins),
+        seed=42,
+        test_fraction=0.3,
+        corpora=pins,
+        files={
+            "tuning.jsonl": file_sha256(source / "tuning.jsonl"),
+            "test.jsonl": file_sha256(source / "test.jsonl"),
+        },
+    )
+    (source / "header.json").write_text(header.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    (source / "manifest.json").write_text(
+        json.dumps(
+            {
+                "manifest_version": "1.0",
+                "notice": review._PROVISIONAL_NOTICE,
+                "input_file": "raw_candidates.jsonl",
+                "input_sha256": file_sha256(source / "raw_candidates.jsonl"),
+                "triage_version": "fixture-v1",
+                "triage_parameters": {},
+                "corpus_version": header.corpus_version,
+                "corpus_pins": {"fastapi": pin.model_dump(mode="json")},
+                "embedding_model": "fixture",
+                "counts": {
+                    "raw_candidates": len(raw),
+                    "prepared_items": len(items),
+                    "triage_by_status": {"screen_passed": len(triage)},
+                    "prepared_by_source": {"fastapi": len(items)},
+                    "prepared_by_answerability": {
+                        "answerable": sum(item.answerable for item in items),
+                        "unanswerable": sum(not item.answerable for item in items),
+                    },
+                    "triage_by_source_and_status": {"fastapi": {"screen_passed": len(triage)}},
+                    "triage_by_answerability": {"unanswerable": {"screen_passed": len(triage)}},
+                    "deduplicated": 0,
+                    "filter_drops": {},
+                },
+                "current_minimums": {
+                    "required_total": 200,
+                    "required_unanswerable": 40,
+                    "would_be_met": len(items) >= 200,
+                },
+                "files": {
+                    name: file_sha256(source / name)
+                    for name in (
+                        "raw_candidates.jsonl",
+                        "corpus-pins.yaml",
+                        "tuning.jsonl",
+                        "test.jsonl",
+                        "unanswerable_triage.jsonl",
+                        "filter_report.json",
+                        "header.json",
+                    )
+                },
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return source
+
+
+def _source_hashes(source: Path) -> dict[str, str]:
+    """Return every file hash in a fixture source directory."""
+    return {path.name: file_sha256(path) for path in sorted(source.iterdir()) if path.is_file()}
+
+
+def _plan(source: Path, output: Path, **kwargs: Any) -> promotion.PromotionPlan:
+    """Use a stable fixture version and seed unless the test overrides them."""
+    return promotion.plan_promotion(
+        source_dir=source,
+        output_dir=output,
+        dataset_version=output.name,
+        seed=kwargs.get("seed", 17),
+        exclude_ids=kwargs.get("exclude_ids", ()),
+    )
+
+
+def test_dry_run_is_read_only_and_reports_counts(tmp_path: Path) -> None:
+    """Default promotion planning creates no files and preserves the reviewed source."""
+    source = _write_provisional(tmp_path, _fixture_items())
+    before = _source_hashes(source)
+    output = tmp_path / "final" / "m4a-reviewed-1"
+
+    plan = _plan(source, output)
+
+    assert plan.eligible  # The mandatory exclusion leaves 209; both reviewed minima still pass.
+    assert plan.counts_before["total"] == 210
+    assert plan.counts_after["total"] == 209
+    assert plan.counts_after["verified_unanswerable"] == 50
+    assert not output.exists()
+    assert not output.parent.exists()
+    assert _source_hashes(source) == before
+
+
+def test_excluded_candidate_is_recorded_and_not_modified_in_source(tmp_path: Path) -> None:
+    """The flagged candidate is excluded from output with an explicit reason."""
+    source = _write_provisional(tmp_path, _fixture_items())
+    before = _source_hashes(source)
+    plan = _plan(source, tmp_path / "final" / "m4a-reviewed-1")
+
+    exclusion = next(record for record in plan.exclusions if record["id"] == EXCLUDED_ID)
+    assert "not supported" in exclusion["reason"]
+    assert all(item.id != EXCLUDED_ID for item in [*plan.tuning_items, *plan.test_items])
+    assert _source_hashes(source) == before
+
+
+def test_unknown_exclusion_id_is_rejected(tmp_path: Path) -> None:
+    """Typos in explicit exclusion IDs do not silently pass through."""
+    source = _write_provisional(tmp_path, _fixture_items())
+    with pytest.raises(ValueError, match="Unknown exclusion item IDs"):
+        _plan(source, tmp_path / "final" / "m4a-reviewed-1", exclude_ids=("missing-id",))
+
+
+def test_insufficient_total_and_verified_unanswerable_are_reported(tmp_path: Path) -> None:
+    """The planner reports each minimum separately without relaxing either gate."""
+    source = _write_provisional(
+        tmp_path, _fixture_items(total=100, verified_unanswerable=20, unverified_answerable=10)
+    )
+    plan = _plan(source, tmp_path / "final" / "m4a-reviewed-1")
+    assert any("eligible total" in failure for failure in plan.threshold_failures)
+    assert any("verified unanswerable count" in failure for failure in plan.threshold_failures)
+    output = tmp_path / "blocked" / "m4a-reviewed-1"
+    with pytest.raises(ValueError, match="thresholds failed"):
+        promotion.promote_dataset(
+            source_dir=source,
+            output_dir=output,
+            dataset_version=output.name,
+            apply=True,
+        )
+    assert not output.exists()
+
+
+def test_insufficient_total_verified_minimum_is_reported(tmp_path: Path) -> None:
+    """The original M4 60-human-review requirement remains a separate eligibility gate."""
+    source = _write_provisional(
+        tmp_path, _fixture_items(total=210, verified_unanswerable=50, unverified_answerable=210)
+    )
+    plan = _plan(source, tmp_path / "final" / "m4a-reviewed-1")
+    assert any("verified total" in failure for failure in plan.threshold_failures)
+
+
+def test_unverified_items_and_unanswerables_never_enter_test(tmp_path: Path) -> None:
+    """Only complete verified section groups are eligible for held-out test."""
+    source = _write_provisional(tmp_path, _fixture_items())
+    plan = _plan(source, tmp_path / "final" / "m4a-reviewed-1")
+    assert plan.test_items
+    assert all(item.verified for item in plan.test_items)
+    assert all(item.verified or item.split == "tuning" for item in plan.tuning_items)
+    assert all(item.verified for item in plan.test_items if not item.answerable)
+
+
+def test_items_sharing_sections_are_never_split_across_outputs(tmp_path: Path) -> None:
+    """A shared evidence section remains wholly in one split."""
+    items = _fixture_items()
+    shared = (
+        items[3]
+        .gold_evidence[0]
+        .model_copy(
+            update={
+                "url": items[2].gold_evidence[0].url,
+                "heading_path": items[2].gold_evidence[0].heading_path,
+            }
+        )
+    )
+    items[3] = items[3].model_copy(update={"gold_evidence": [shared]})
+    source = _write_provisional(tmp_path, items)
+    plan = _plan(source, tmp_path / "final" / "m4a-reviewed-1")
+    item_splits = {
+        item.id: "test" if item in plan.test_items else "tuning"
+        for item in [*plan.tuning_items, *plan.test_items]
+    }
+    assert item_splits[items[2].id] == item_splits[items[3].id]
+
+
+def test_unverified_single_group_refuses_empty_test_split(tmp_path: Path) -> None:
+    """Promotion never publishes an empty test split when no verified group is eligible."""
+    items = _fixture_items(total=210, verified_unanswerable=0, unverified_answerable=210)
+    source = _write_provisional(tmp_path, items)
+    plan = _plan(source, tmp_path / "final" / "m4a-reviewed-1")
+    assert not plan.test_items
+    assert any("empty test split" in failure for failure in plan.threshold_failures)
+    output = tmp_path / "blocked" / "m4a-reviewed-1"
+    with pytest.raises(ValueError, match="empty test split"):
+        promotion.promote_dataset(
+            source_dir=source,
+            output_dir=output,
+            dataset_version=output.name,
+            apply=True,
+        )
+    assert not output.exists()
+
+
+def test_duplicate_item_ids_are_rejected(tmp_path: Path) -> None:
+    """Duplicate reviewed IDs fail before split planning."""
+    items = _fixture_items()
+    items[2] = items[2].model_copy(update={"id": items[1].id})
+    source = _write_provisional(tmp_path, items)
+    with pytest.raises(ValueError, match="Duplicate item ID"):
+        _plan(source, tmp_path / "final" / "m4a-reviewed-1")
+
+
+def test_invalid_provisional_header_hash_is_rejected(tmp_path: Path) -> None:
+    """Source hashes are checked before any promotion plan can be applied."""
+    source = _write_provisional(tmp_path, _fixture_items())
+    tuning = source / "tuning.jsonl"
+    tuning.write_text(tuning.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="hash mismatch"):
+        _plan(source, tmp_path / "final" / "m4a-reviewed-1")
+
+
+def test_finalized_source_and_existing_destination_are_refused(tmp_path: Path) -> None:
+    """Final sources cannot be promoted again, and output paths are never overwritten."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output = tmp_path / "published" / "m4a-reviewed-1"
+    plan = promotion.promote_dataset(
+        source_dir=source, output_dir=output, dataset_version=output.name, apply=True
+    )
+    assert plan.eligible
+    with pytest.raises(ValueError, match="final, sealed"):
+        _plan(output, tmp_path / "second" / "m4a-reviewed-2")
+    with pytest.raises(FileExistsError, match="already exists"):
+        _plan(source, output)
+
+
+def test_deterministic_split_and_finalized_bytes(tmp_path: Path) -> None:
+    """The same reviewed input, version, and seed produce identical file bytes."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    before = _source_hashes(source)
+    left = tmp_path / "left" / "m4a-reviewed-1"
+    right = tmp_path / "right" / "m4a-reviewed-1"
+    left_plan = promotion.promote_dataset(
+        source_dir=source, output_dir=left, dataset_version=left.name, seed=17, apply=True
+    )
+    right_plan = promotion.promote_dataset(
+        source_dir=source, output_dir=right, dataset_version=right.name, seed=17, apply=True
+    )
+    assert [item.id for item in left_plan.test_items] == [item.id for item in right_plan.test_items]
+    left_files = {p.name: p.read_bytes() for p in left.iterdir() if p.is_file()}
+    right_files = {p.name: p.read_bytes() for p in right.iterdir() if p.is_file()}
+    assert left_files == right_files
+    assert _source_hashes(source) == before
+    manifest = json.loads((left / "manifest.json").read_text(encoding="utf-8"))
+    assert EXCLUDED_ID in {record["id"] for record in manifest["exclusions"]}
+    assert manifest["source_review_decision_count"] == 200
+    assert manifest["source_reviewers"] == ["Reviewer"]
+
+
+def test_seal_and_manifest_metadata_are_verified(tmp_path: Path) -> None:
+    """The deterministic seal detects metadata edits even if data files are unchanged."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output = tmp_path / "final" / "m4a-reviewed-1"
+    promotion.promote_dataset(
+        source_dir=source, output_dir=output, dataset_version=output.name, apply=True
+    )
+    verify_finalized_manifest(output)
+    manifest_path = output / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["dataset_version"] = "tampered"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="seal hash mismatch"):
+        verify_finalized_manifest(output)
+
+
+def test_tampered_final_data_file_is_detected(tmp_path: Path) -> None:
+    """The final manifest detects post-publication edits to split data."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output = tmp_path / "final" / "m4a-reviewed-1"
+    promotion.promote_dataset(
+        source_dir=source, output_dir=output, dataset_version=output.name, apply=True
+    )
+    with (output / "tuning.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write("tampered\n")
+    with pytest.raises(ValueError, match="hash mismatch"):
+        verify_finalized_manifest(output)
+
+
+def test_published_dataset_loads_through_split_loader_and_final_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final outputs are readable through existing loaders and review(final=True)."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output_dir = tmp_path / "final" / "m4a-reviewed-1"
+    promotion.promote_dataset(
+        source_dir=source,
+        output_dir=output_dir,
+        dataset_version=output_dir.name,
+        apply=True,
+    )
+    assert load_split(output_dir, "tuning")
+    test_items = load_split(output_dir, "test", final=True)
+    assert test_items and all(item.verified for item in test_items)
+    corpus = _fixture_corpus()
+    monkeypatch.setattr(review, "load_pinned_corpus", lambda *args, **kwargs: corpus)
+    review.review_dataset(
+        dataset_dir=output_dir,
+        corpus_cache=tmp_path,
+        pins_path=output_dir / "corpus-pins.yaml",
+        reviewer="Fixture reviewer",
+        final=True,
+        input_fn=lambda _: "q",
+        output=lambda _: None,
+    )
+
+
+def test_final_review_refreshes_manifest_after_a_human_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The existing final review flow maintains the seal after its accepted decision."""
+    source = _write_provisional(tmp_path, _fixture_items())
+    output = tmp_path / "final" / "m4a-reviewed-1"
+    promotion.promote_dataset(
+        source_dir=source, output_dir=output, dataset_version=output.name, apply=True
+    )
+    corpus = _fixture_corpus()
+    monkeypatch.setattr(review, "load_pinned_corpus", lambda *args, **kwargs: corpus)
+    review.review_dataset(
+        dataset_dir=output,
+        corpus_cache=tmp_path,
+        pins_path=output / "corpus-pins.yaml",
+        reviewer="Second reviewer",
+        final=True,
+        input_fn=lambda _: "a",
+        output=lambda _: None,
+    )
+    verify_finalized_manifest(output)
+
+
+def test_atomic_publication_failure_cleans_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed final directory rename leaves no partial destination or staging tree."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output = tmp_path / "final" / "m4a-reviewed-1"
+
+    def fail_rename(*args: object, **kwargs: object) -> None:
+        raise OSError("simulated rename failure")
+
+    monkeypatch.setattr(promotion, "_rename_directory", fail_rename)
+    with pytest.raises(OSError, match="simulated rename failure"):
+        promotion.promote_dataset(
+            source_dir=source, output_dir=output, dataset_version=output.name, apply=True
+        )
+    assert not output.exists()
+    assert not output.parent.exists()
+
+
+def test_source_decisions_and_human_edits_are_preserved(tmp_path: Path) -> None:
+    """Promotion retains the reviewed answer and original decision history bytes."""
+    source = _write_provisional(tmp_path, _fixture_items())
+    original_decisions = (source / "review_decisions.jsonl").read_bytes()
+    plan = _plan(source, tmp_path / "final" / "m4a-reviewed-1")
+    edited = next(
+        item for item in plan.source_items if item.reference_answer == "Human-edited reference."
+    )
+    promoted = next(item for item in [*plan.tuning_items, *plan.test_items] if item.id == edited.id)
+    assert promoted.reference_answer == "Human-edited reference."
+    assert plan.decision_bytes == original_decisions
+    assert plan.source_decision_count == len(original_decisions.splitlines())
+
+
+def test_source_decision_log_with_duplicate_item_ids_is_rejected(tmp_path: Path) -> None:
+    """The audit log cannot imply a superseding decision because the review CLI does not."""
+    source = _write_provisional(tmp_path, _fixture_items())
+    path = source / "review_decisions.jsonl"
+    first = path.read_text(encoding="utf-8").splitlines()[0]
+    path.write_text(path.read_text(encoding="utf-8") + first + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Multiple review decisions"):
+        _plan(source, tmp_path / "final" / "m4a-reviewed-1")
+
+
+def test_cli_dry_run_is_default_and_apply_is_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI planning writes nothing unless --apply is passed."""
+    source = _write_provisional(tmp_path, _fixture_items())
+    output = tmp_path / "final" / "m4a-reviewed-1"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "docspilot",
+            "eval-promote",
+            "--source-dir",
+            str(source),
+            "--output-dir",
+            str(output),
+            "--dataset-version",
+            output.name,
+        ],
+    )
+    from docspilot import cli
+
+    cli.main()
+    output_text = capsys.readouterr().out
+    printed = json.loads(output_text[: output_text.index("\nDry run only")])
+    assert printed["eligible"] is True
+    assert not output.exists()
+
+
+def _fixture_corpus() -> Any:
+    """Build an empty corpus with the exact source pin version for final review smoke tests."""
+    from docspilot.eval.corpus import PinnedCorpus
+
+    pin = CorpusPin(
+        repo="https://example.invalid/docs.git",
+        docs_path="docs",
+        base_url="https://docs.example",
+        version="v1",
+        license="MIT",
+        commit="a" * 40,
+    )
+    return PinnedCorpus(
+        pins={"fastapi": pin},
+        corpus_version=corpus_version({"fastapi": pin}),
+        documents={},
+        sections=(),
+    )

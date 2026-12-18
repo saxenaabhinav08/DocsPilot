@@ -15,8 +15,10 @@ from docspilot.eval.dataset import (
     file_sha256,
     force_unverified_unanswerables_to_tuning,
     load_jsonl,
+    refresh_finalized_manifest,
     stratified_review_order,
     triage_status,
+    verify_finalized_manifest,
     write_counts,
     write_jsonl,
 )
@@ -465,6 +467,7 @@ def _persist(
     update_header_hashes(dataset_dir)
     all_items = [*by_split["tuning"], *by_split["test"]]
     write_counts(dataset_dir, all_items)
+    refresh_finalized_manifest(dataset_dir)
     from docspilot.eval.generation import write_methodology_counts
 
     write_methodology_counts(dataset_dir.parent.parent / "docs" / "eval-methodology.md", all_items)
@@ -500,6 +503,7 @@ def review_dataset(
     header_path = dataset_dir / "header.json"
     if not header_path.exists():
         raise FileNotFoundError("Dataset is not generated yet; run eval-generate first.")
+    verify_finalized_manifest(dataset_dir)
     header = DatasetHeader.model_validate_json(header_path.read_text(encoding="utf-8"))
     for filename, expected in header.files.items():
         actual = file_sha256(dataset_dir / filename)
