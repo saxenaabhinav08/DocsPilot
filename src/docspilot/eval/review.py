@@ -99,7 +99,7 @@ def _dataset_is_sealed(dataset_dir: Path) -> bool:
             "current_minimums",
             "files",
         }
-        optional_manifest_fields = {"sealed", "finalized", "seal_hash", "status"}
+        optional_manifest_fields = {"sealed", "finalized", "seal_hash", "status", "extensions"}
         if (
             not required_manifest_fields.issubset(manifest)
             or not set(manifest).issubset(required_manifest_fields | optional_manifest_fields)
@@ -121,6 +121,7 @@ def _dataset_is_sealed(dataset_dir: Path) -> bool:
             or not _valid_prepare_counts(manifest.get("counts"))
             or not _valid_current_minimums(manifest.get("current_minimums"))
             or not _valid_prepare_files(manifest.get("files"))
+            or ("extensions" in manifest and not _valid_extension_history(manifest["extensions"]))
         ):
             return True
     try:
@@ -338,6 +339,54 @@ def _valid_prepare_files(value: object) -> bool:
             for digest in value.values()
         )
     )
+
+
+def _valid_extension_history(value: object) -> bool:
+    """Validate additive handwritten-intake provenance records in a provisional manifest."""
+    if not isinstance(value, list):
+        return False
+    required = {
+        "source_dataset_version",
+        "source_manifest_sha256",
+        "source_review_decisions_sha256",
+        "human_questions_sha256",
+        "question_count",
+        "candidate_count",
+        "accepted_count",
+        "dropped_counts",
+    }
+    for record in value:
+        if not isinstance(record, dict) or set(record) != required:
+            return False
+        if (
+            not isinstance(record["source_dataset_version"], str)
+            or not record["source_dataset_version"]
+        ):
+            return False
+        for key in (
+            "source_manifest_sha256",
+            "source_review_decisions_sha256",
+            "human_questions_sha256",
+        ):
+            digest = record[key]
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or any(character not in "0123456789abcdef" for character in digest)
+            ):
+                return False
+        if any(
+            not _is_nonnegative_int(record[key])
+            for key in ("question_count", "candidate_count", "accepted_count")
+        ):
+            return False
+        dropped = record["dropped_counts"]
+        if not isinstance(dropped, dict) or any(
+            not isinstance(name, str) or not _is_nonnegative_int(count)
+            for name, count in dropped.items()
+        ):
+            return False
+    return True
 
 
 def _valid_count_map(value: object) -> bool:
@@ -606,8 +655,9 @@ def review_tuning_only(
     reviewer: str,
     input_fn: Callable[[str], str] = input,
     output: Callable[[str], None] = print,
+    unanswerable_only: bool = False,
 ) -> int:
-    """Review only tuning.jsonl items without ever accessing the sealed test split."""
+    """Review tuning items, optionally restricting the queue to unanswerables."""
     if not reviewer.strip():
         raise ValueError("Reviewer name must not be empty")
     if _dataset_is_sealed(dataset_dir):
@@ -651,15 +701,19 @@ def review_tuning_only(
     )
     checks_by_id = {str(check["id"]): check for check in checks}
     decided_ids = _decision_ids(dataset_dir)
-    order = [
+    undecided = [
         item
         for item in stratified_review_order(tuning_items, seed=header.seed)
         if item.id not in decided_ids
     ]
-    output(
+    order = [item for item in undecided if not item.answerable] if unanswerable_only else undecided
+    queue_message = (
         f"Review queue: {len(order)} unverified items (tuning only); queue order balances "
         "category, source, and answerability. Accept/edit verifies; reject removes; skip defers."
     )
+    if unanswerable_only:
+        queue_message += f" Omitted {len(undecided) - len(order)} other undecided items."
+    output(queue_message)
     index = 0
     while index < len(order):
         item = order[index]

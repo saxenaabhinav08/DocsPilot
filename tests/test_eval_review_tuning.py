@@ -874,3 +874,66 @@ def test_cli_tuning_only_requires_dataset_dir(capsys: pytest.CaptureFixture[str]
     assert exc_info.value.code == 2
     captured = capsys.readouterr()
     assert "--dataset-dir" in captured.err
+
+
+def test_unanswerable_only_queue_omits_answerable_and_decided_items(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The opt-in filter queues only undecided unanswerable tuning items."""
+    dataset_dir, items, corpus = _setup_tuning_review(tmp_path)
+    answerable_2 = _make_tuning_item("How does FastAPI validate a second query parameter?")
+    unanswerable_1 = _make_tuning_item(
+        "Does FastAPI support moonphase serialization?", answerable=False
+    )
+    unanswerable_2 = _make_tuning_item(
+        "Does FastAPI support nebula serialization?", answerable=False
+    )
+    all_items = [*items, answerable_2, unanswerable_1, unanswerable_2]
+    write_jsonl(dataset_dir / "tuning.jsonl", all_items)
+    review.update_tuning_header_hash(dataset_dir)
+    (dataset_dir / "review_decisions.jsonl").write_text(
+        json.dumps(
+            {
+                "id": unanswerable_2.id,
+                "action": "accepted",
+                "reviewer": "Earlier reviewer",
+                "reviewed_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(review, "load_pinned_corpus", lambda *args, **kwargs: corpus)
+    messages: list[str] = []
+    review.review_tuning_only(
+        dataset_dir=dataset_dir,
+        corpus_cache=tmp_path,
+        pins_path=dataset_dir / "corpus-pins.yaml",
+        reviewer="Test Reviewer",
+        input_fn=lambda _: "q",
+        output=messages.append,
+        unanswerable_only=True,
+    )
+    shown = [message for message in messages if "Question:" in message]
+    assert len(shown) == 1
+    assert unanswerable_1.question in shown[0]
+    assert all(item.question not in "\n".join(shown) for item in (answerable_2, unanswerable_2))
+    assert any("omitted 2" in message.lower() for message in messages)
+
+
+def test_unanswerable_only_cli_flag_requires_tuning_only(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The unanswerable-only option rejects final review mode."""
+    from docspilot import cli
+
+    with pytest.raises(SystemExit) as exc_info:
+        with patch.object(
+            sys,
+            "argv",
+            ["docspilot", "eval-review", "--reviewer", "Abhi", "--final", "--unanswerable-only"],
+        ):
+            cli.main()
+    assert exc_info.value.code == 2
+    assert "--unanswerable-only requires --tuning-only" in capsys.readouterr().err

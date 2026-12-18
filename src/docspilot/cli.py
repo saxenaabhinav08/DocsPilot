@@ -117,6 +117,17 @@ def main() -> None:
     prepare_parser.add_argument("--dataset-root", type=Path)
     prepare_parser.add_argument("--corpus-cache", type=Path)
     prepare_parser.add_argument("--rebuild-to", type=Path)
+    extend_parser = subparsers.add_parser(
+        "eval-extend", help="preview or extend a reviewed provisional dataset with human questions"
+    )
+    extend_parser.add_argument("--source-dir", type=Path, required=True)
+    extend_parser.add_argument("--questions", type=Path, required=True)
+    extend_parser.add_argument("--output-dir", type=Path)
+    extend_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create a new provisional version (default: preview only)",
+    )
     promote_parser = subparsers.add_parser(
         "eval-promote", help="plan or publish a final dataset from reviewed provisional data"
     )
@@ -134,6 +145,11 @@ def main() -> None:
     review_mode.add_argument("--final", action="store_true")
     review_mode.add_argument("--tuning-only", action="store_true")
     review_parser.add_argument("--dataset-dir", type=Path)
+    review_parser.add_argument(
+        "--unanswerable-only",
+        action="store_true",
+        help="review only undecided unanswerable items in tuning-only mode",
+    )
     stats_parser = subparsers.add_parser(
         "eval-dataset-stats", help="regenerate dataset inventory counts from JSONL"
     )
@@ -193,6 +209,33 @@ def main() -> None:
         print(f"Prepared provisional review data: {destination}")
         print(json.dumps(manifest["counts"], sort_keys=True))
         print(f"Current minimums would be met: {manifest['current_minimums']['would_be_met']}")
+    elif args.command == "eval-extend":
+        root = _repository_root()
+        try:
+            from docspilot.eval.extension import extend_dataset
+
+            extension_plan = extend_dataset(
+                source_dir=args.source_dir,
+                questions_path=args.questions,
+                corpus_cache=root / ".data" / "eval-corpora",
+                output_dir=args.output_dir,
+                write=args.write,
+                embedding_model=get_settings().embedding_model,
+            )
+        except (
+            FileExistsError,
+            FileNotFoundError,
+            PermissionError,
+            RuntimeError,
+            ValueError,
+        ) as error:
+            print(f"Dataset extension stopped: {error}", file=sys.stderr)
+            raise SystemExit(2) from error
+        print(json.dumps(extension_plan.summary(), sort_keys=True, indent=2))
+        if args.write:
+            print(f"Extended provisional dataset: {extension_plan.output_dir}")
+        else:
+            print("Preview only; pass --write to create this new provisional directory.")
     elif args.command == "eval-promote":
         try:
             from docspilot.eval.promotion import promote_dataset
@@ -216,6 +259,8 @@ def main() -> None:
         else:
             print("Dry run only; promotion is blocked by the reported thresholds.")
     elif args.command == "eval-review":
+        if args.unanswerable_only and not args.tuning_only:
+            parser.error("--unanswerable-only requires --tuning-only")
         if not args.final and not args.tuning_only:
             parser.error(
                 "eval-review requires either --tuning-only (provisional tuning review) "
@@ -235,6 +280,7 @@ def main() -> None:
                     corpus_cache=root / ".data" / "eval-corpora",
                     pins_path=dataset_dir / "corpus-pins.yaml",
                     reviewer=args.reviewer,
+                    unanswerable_only=args.unanswerable_only,
                 )
             else:
                 review_dataset(
