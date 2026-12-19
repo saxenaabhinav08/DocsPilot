@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import sys
+import time
 import urllib.request
 from collections import Counter
 from pathlib import Path
@@ -241,6 +242,156 @@ def test_prepare_atomic_failure_leaves_no_partial_output(
         )
     assert not destination.exists()
     assert not (dataset_root / "prepared").exists()
+
+
+def _permission_error(winerror: int) -> PermissionError:
+    error = PermissionError("simulated Windows rename denial")
+    error.winerror = winerror
+    return error
+
+
+def _set_prepare_platform(monkeypatch: pytest.MonkeyPatch, platform: str) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(prepare.__dict__, "sys", SimpleNamespace(platform=platform))
+
+
+def test_prepare_directory_rename_retries_transient_windows_sharing_violation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient Windows sharing violation retries and publishes the directory."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "payload.txt").write_text("published", encoding="utf-8")
+    destination = tmp_path / "prepared"
+    real_replace = os.replace
+    calls = 0
+    delays: list[float] = []
+
+    def transient_replace(source: Path, target: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise _permission_error(5)
+        real_replace(source, target)
+
+    _set_prepare_platform(monkeypatch, "win32")
+    monkeypatch.setattr(prepare.os, "replace", transient_replace)
+    monkeypatch.setattr(time, "sleep", delays.append)
+
+    prepare._replace_prepared_directory(staging, destination)
+
+    assert calls == 3
+    assert delays == [0.05, 0.1]
+    assert (destination / "payload.txt").read_text(encoding="utf-8") == "published"
+    assert not staging.exists()
+
+
+def test_prepare_directory_rename_persistent_windows_sharing_violation_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Persistent sharing violations re-raise after five attempts and preserve staging."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "payload.txt").write_text("staged", encoding="utf-8")
+    destination = tmp_path / "prepared"
+    failure = _permission_error(5)
+    calls = 0
+    delays: list[float] = []
+
+    def persistent_replace(source: Path, target: Path) -> None:
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    _set_prepare_platform(monkeypatch, "win32")
+    monkeypatch.setattr(prepare.os, "replace", persistent_replace)
+    monkeypatch.setattr(time, "sleep", delays.append)
+
+    with pytest.raises(PermissionError) as raised:
+        prepare._replace_prepared_directory(staging, destination)
+
+    assert raised.value is failure
+    assert calls == 5
+    assert delays == [0.05, 0.1, 0.2, 0.4]
+    assert (staging / "payload.txt").read_text(encoding="utf-8") == "staged"
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    ("platform", "failure"),
+    [
+        ("linux", _permission_error(5)),
+        ("win32", _permission_error(13)),
+        ("win32", FileNotFoundError("missing source directory")),
+        ("win32", OSError("invalid path")),
+    ],
+)
+def test_prepare_directory_rename_does_not_retry_other_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    failure: OSError,
+) -> None:
+    """Only Windows PermissionError with winerror 5 enters the retry loop."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "payload.txt").write_text("staged", encoding="utf-8")
+    destination = tmp_path / "prepared"
+    calls = 0
+    delays: list[float] = []
+
+    def failing_replace(source: Path, target: Path) -> None:
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    _set_prepare_platform(monkeypatch, platform)
+    monkeypatch.setattr(prepare.os, "replace", failing_replace)
+    monkeypatch.setattr(time, "sleep", delays.append)
+
+    with pytest.raises(type(failure)) as raised:
+        prepare._replace_prepared_directory(staging, destination)
+
+    assert raised.value is failure
+    assert calls == 1
+    assert delays == []
+    assert (staging / "payload.txt").read_text(encoding="utf-8") == "staged"
+    assert not destination.exists()
+
+
+def test_prepare_directory_rename_aborts_if_destination_appears_during_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A destination created during backoff is never replaced by the retry."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "payload.txt").write_text("staged", encoding="utf-8")
+    destination = tmp_path / "prepared"
+    calls = 0
+    delays: list[float] = []
+
+    def failing_replace(source: Path, target: Path) -> None:
+        nonlocal calls
+        calls += 1
+        raise _permission_error(5)
+
+    def create_destination(delay: float) -> None:
+        delays.append(delay)
+        destination.mkdir()
+        (destination / "protected.txt").write_text("keep", encoding="utf-8")
+
+    _set_prepare_platform(monkeypatch, "win32")
+    monkeypatch.setattr(prepare.os, "replace", failing_replace)
+    monkeypatch.setattr(time, "sleep", create_destination)
+
+    with pytest.raises(FileExistsError, match="appeared during rename retry"):
+        prepare._replace_prepared_directory(staging, destination)
+
+    assert calls == 1
+    assert delays == [0.05]
+    assert (destination / "protected.txt").read_text(encoding="utf-8") == "keep"
+    assert (staging / "payload.txt").read_text(encoding="utf-8") == "staged"
 
 
 def test_prepare_refuses_candidates_from_a_different_corpus_pin(
