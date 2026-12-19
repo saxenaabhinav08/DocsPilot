@@ -16,11 +16,13 @@ from typing import Any
 
 from docspilot.eval.dataset import (
     DatasetHeader,
+    DatasetHeaderV2,
     DatasetItem,
     calculate_seal_hash,
     canonical_json_bytes,
     count_items,
     file_sha256,
+    load_dataset_header,
     load_jsonl,
     split_by_section,
     verify_finalized_manifest,
@@ -128,6 +130,10 @@ def plan_promotion(
         raise FileExistsError(f"Promotion output already exists: {destination}")
     if source == destination or _is_relative_to(destination, source):
         raise ValueError("Promotion output must be a new directory outside the source dataset")
+    if (source / "header.json").is_file():
+        header = load_dataset_header(source / "header.json")
+        if isinstance(header, DatasetHeaderV2):
+            raise ValueError("Schema-v2 promotion is disabled until Phase 2B")
     if _dataset_is_sealed(source):
         raise ValueError("Promotion source is final, sealed, or not a valid provisional dataset")
 

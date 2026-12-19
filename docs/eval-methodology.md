@@ -66,6 +66,24 @@ new directory; the source review copy is retained. The final manifest seals outp
 records source and decision provenance. Its seal uses SHA-256 over canonical manifest JSON with
 the `seal_hash` field omitted.
 
+## Answerability schema v2 (provisional only)
+
+Schema v1 remains the default for generation, prepare, and review. Schema v2 separates the
+question type category from the answerability class, expected behavior, and derived `answerable`
+label. Its supported policy is recorded in the v2 header as `answerability_policy_version`.
+Class E with category `ambiguous` and behavior `clarification` is eligible and derives
+`answerable=true`; E with another category is invalid. Class F has no behavior and is never
+final-eligible. Converted v1 records remain unresolved, retain their prior boolean only as the
+provisional `legacy_answerable` field, reset verification/reviewer data, and remain in tuning.
+The original v1 record is the provenance reference for any future v2 annotation.
+
+For v2 inventory, only class D (`evidence_based_abstention`) counts toward the SPEC's 40+
+unanswerable questions; class-C `partial_with_uncertainty` is reported separately. Current
+promotion still counts every `answerable=false` record, so Phase 2B must update promotion to use
+class D and resolve verification through its annotation ledger. Promotion thresholds are unchanged
+in this phase. V2 finalization, promotion, and review are disabled until that ledger and final
+provenance are implemented. The manifest schema and canonical seal are unchanged.
+
 ## Corpus and splits
 
 `evals/datasets/corpus-pins.yaml` records each source repository's full commit SHA, upstream

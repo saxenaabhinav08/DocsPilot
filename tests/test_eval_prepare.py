@@ -319,6 +319,20 @@ def test_prepared_files_load_in_eval_review_and_manifest_matches_replay(
     assert sum("Likely answerable; excluded pending review" in message for message in messages) == 1
 
 
+def test_prepare_default_schema_remains_v1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default prepare path continues to emit the byte-compatible v1 header."""
+    dataset_root, corpus, _ = setup_dataset(tmp_path)
+    patch_local_prepare(monkeypatch, corpus)
+    destination, _ = prepare.prepare_dataset(
+        dataset_root=dataset_root,
+        corpus_cache=tmp_path / "corpora",
+        rebuild_to=dataset_root / "prepared" / "schema-v1",
+    )
+    header = json.loads((destination / "header.json").read_text(encoding="utf-8"))
+    assert header["schema_version"] == "1.0"
+    assert "answerability_policy_version" not in header
+
+
 def test_real_prepared_directory_passes_tuning_guard_without_test_file_access(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -14,6 +14,7 @@ from docspilot.eval.dataset import (
     evidence_context,
     file_sha256,
     force_unverified_unanswerables_to_tuning,
+    load_dataset_header,
     load_jsonl,
     stratified_review_order,
     triage_status,
@@ -134,6 +135,8 @@ def _dataset_is_sealed(dataset_dir: Path) -> bool:
     except (OSError, json.JSONDecodeError):
         return True
     if not isinstance(header, dict):
+        return True
+    if header.get("schema_version") != "1.0":
         return True
     if _metadata_indicates_finalization(header):
         return True
@@ -561,7 +564,9 @@ def review_dataset(
         raise PermissionError(_FINAL_DATASET_IMMUTABLE) from error
     if is_sealed:
         raise PermissionError(_FINAL_DATASET_IMMUTABLE)
-    header = DatasetHeader.model_validate_json(header_path.read_text(encoding="utf-8"))
+    header = load_dataset_header(header_path)
+    if header.schema_version != "1.0":
+        raise ValueError("Schema-v2 review is disabled until Phase 2B")
     for filename, expected in header.files.items():
         actual = file_sha256(dataset_dir / filename)
         if actual != expected:
@@ -660,12 +665,14 @@ def review_tuning_only(
     """Review tuning items, optionally restricting the queue to unanswerables."""
     if not reviewer.strip():
         raise ValueError("Reviewer name must not be empty")
+    header_path = dataset_dir / "header.json"
     if _dataset_is_sealed(dataset_dir):
         raise PermissionError(_FINAL_DATASET_IMMUTABLE)
-    header_path = dataset_dir / "header.json"
     if not header_path.exists():
         raise FileNotFoundError("Dataset is not generated yet; run eval-prepare first.")
     header_data = json.loads(header_path.read_text(encoding="utf-8"))
+    if isinstance(header_data, dict) and header_data.get("schema_version") == "2.0":
+        raise ValueError("Schema-v2 review is disabled until Phase 2B")
     optional_count_keys = (
         "counts",
         "split_counts",

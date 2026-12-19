@@ -9,7 +9,14 @@ import httpx
 
 from docspilot.core.config import get_settings
 from docspilot.core.qdrant import create_qdrant_client
-from docspilot.eval.dataset import load_jsonl, write_counts
+from docspilot.eval.dataset import (
+    DatasetHeaderV2,
+    file_sha256,
+    load_dataset_header,
+    load_jsonl,
+    load_versioned_split,
+    write_counts,
+)
 from docspilot.eval.review import review_dataset, review_tuning_only
 from docspilot.retrieval.collections import STRATEGIES, resolve_sources
 from docspilot.retrieval.components import (
@@ -298,10 +305,22 @@ def main() -> None:
             parser.error("dataset inventory includes sealed test data; pass --final explicitly")
         root = _repository_root()
         dataset_dir = root / "evals" / "datasets"
-        items = [
-            *load_jsonl(dataset_dir / "tuning.jsonl"),
-            *load_jsonl(dataset_dir / "test.jsonl", final=args.final),
-        ]
+        header_path = dataset_dir / "header.json"
+        header = load_dataset_header(header_path) if header_path.is_file() else None
+        if isinstance(header, DatasetHeaderV2):
+            items = load_versioned_split(dataset_dir, "tuning")
+            test_path = dataset_dir / "test.jsonl"
+            if test_path.is_file():
+                if test_path.stat().st_size:
+                    raise ValueError("Schema-v2 final stats are disabled until Phase 2B")
+                expected_test_hash = header.files.get("test.jsonl")
+                if expected_test_hash is not None and file_sha256(test_path) != expected_test_hash:
+                    raise ValueError("Schema-v2 empty test split does not match its header hash")
+        else:
+            items = [
+                *load_jsonl(dataset_dir / "tuning.jsonl"),
+                *load_jsonl(dataset_dir / "test.jsonl", final=args.final),
+            ]
         counts = write_counts(dataset_dir, items)
         from docspilot.eval.generation import write_methodology_counts
 
