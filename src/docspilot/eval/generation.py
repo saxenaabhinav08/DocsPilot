@@ -32,6 +32,7 @@ from docspilot.eval.dataset import (
     deduplicate_questions,
     filter_candidates,
     force_unverified_unanswerables_to_tuning,
+    has_finalization_markers,
     load_jsonl,
     make_item,
     split_by_section,
@@ -467,6 +468,11 @@ def finalize_dataset(
     embedding_model: str = "BAAI/bge-small-en-v1.5",
 ) -> FilterReport:
     """Filter, split, hash, and report a completed candidate pool."""
+    if has_finalization_markers(dataset_dir):
+        raise ValueError(
+            "Finalization destination contains existing dataset or finalization artifacts; "
+            "choose a new versioned destination. Existing files were not modified."
+        )
     embedder = SentenceTransformerEmbedder(embedding_model)
     section_paths: dict[tuple[str, str], set[tuple[str, ...]]] = defaultdict(set)
     for section in corpus.sections:

@@ -18,6 +18,7 @@ from docspilot.eval.dataset import (
     DatasetItem,
     GeneratedWith,
     GoldEvidence,
+    calculate_seal_hash,
     corpus_version,
     file_sha256,
     load_split,
@@ -418,6 +419,222 @@ def test_tampered_final_data_file_is_detected(tmp_path: Path) -> None:
         verify_finalized_manifest(output)
 
 
+@pytest.mark.parametrize(
+    "damage", ["valid", "malformed_manifest", "missing_manifest", "missing_seal"]
+)
+def test_finalizer_refuses_finalized_destination_before_filtering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    """Finalization refuses sealed or damaged final-shaped directories without writes."""
+    from docspilot.eval import generation
+
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output = tmp_path / "final" / "m4a-reviewed-1"
+    promotion.promote_dataset(
+        source_dir=source, output_dir=output, dataset_version=output.name, apply=True
+    )
+    manifest_path = output / "manifest.json"
+    if damage == "valid":
+        pass
+    elif damage == "malformed_manifest":
+        manifest_path.write_text("{broken", encoding="utf-8")
+    elif damage == "missing_manifest":
+        manifest_path.unlink()
+    else:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest.pop("seal_hash")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in output.iterdir() if p.is_file()}
+
+    def filtering_must_not_run(*args: object, **kwargs: object) -> object:
+        raise AssertionError("candidate filtering ran before destination guard")
+
+    monkeypatch.setattr(generation, "filter_candidates", filtering_must_not_run)
+    with pytest.raises(ValueError, match="new versioned destination"):
+        generation.finalize_dataset(
+            corpus=None,  # type: ignore[arg-type]
+            dataset_dir=output,
+            candidates=[],
+            seed=42,
+        )
+    after = {p.name: p.read_bytes() for p in output.iterdir() if p.is_file()}
+    assert after == before
+
+
+def test_finalizer_reaches_filtering_for_raw_candidate_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raw-candidate-only directory remains eligible for the legacy finalizer path."""
+    from docspilot.eval import generation
+
+    destination = tmp_path / "raw-run"
+    destination.mkdir()
+    (destination / "raw_candidates.jsonl").write_text("", encoding="utf-8")
+
+    def reached_filter(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("reached-filter")
+
+    monkeypatch.setattr(generation, "filter_candidates", reached_filter)
+    monkeypatch.setattr(generation, "SentenceTransformerEmbedder", lambda *args: object())
+    monkeypatch.setattr(generation, "to_bm25_passages", lambda corpus: [])
+    monkeypatch.setattr(generation, "LocalBM25Searcher", lambda passages: object())
+    with pytest.raises(RuntimeError, match="reached-filter"):
+        generation.finalize_dataset(
+            corpus=type("FixtureCorpus", (), {"sections": [], "documents": {}})(),
+            dataset_dir=destination,
+            candidates=[],
+            seed=42,
+        )
+    assert (destination / "raw_candidates.jsonl").read_text(encoding="utf-8") == ""
+
+
+def test_finalizer_allows_counts_only_legacy_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A counts report alone does not identify a finalized dataset."""
+    from docspilot.eval import generation
+
+    destination = tmp_path / "legacy-root"
+    destination.mkdir()
+    counts_path = destination / "counts.json"
+    counts_path.write_text('{"total": 0}\n', encoding="utf-8")
+
+    def reached_embedder(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("reached-embedder")
+
+    monkeypatch.setattr(generation, "SentenceTransformerEmbedder", reached_embedder)
+    with pytest.raises(RuntimeError, match="reached-embedder"):
+        generation.finalize_dataset(
+            corpus=None,  # type: ignore[arg-type]
+            dataset_dir=destination,
+            candidates=[],
+            seed=42,
+        )
+    assert counts_path.read_text(encoding="utf-8") == '{"total": 0}\n'
+
+
+@pytest.mark.parametrize("state", ["nonexistent", "empty"])
+def test_finalizer_allows_new_or_empty_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """New and empty destinations pass the guard and reach local processing."""
+    from docspilot.eval import generation
+
+    destination = tmp_path / state
+    if state == "empty":
+        destination.mkdir()
+
+    def reached_embedder(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("reached-embedder")
+
+    monkeypatch.setattr(generation, "SentenceTransformerEmbedder", reached_embedder)
+    with pytest.raises(RuntimeError, match="reached-embedder"):
+        generation.finalize_dataset(
+            corpus=None,  # type: ignore[arg-type]
+            dataset_dir=destination,
+            candidates=[],
+            seed=42,
+        )
+    assert not (destination / "header.json").exists()
+
+
+def test_finalizer_preserves_provisional_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prepared, reviewed directory is protected from generation finalization."""
+    from docspilot.eval import generation
+
+    destination = _write_provisional(tmp_path / "prepared", _fixture_items())
+    before = _source_hashes(destination)
+    monkeypatch.setattr(
+        generation,
+        "filter_candidates",
+        lambda *args, **kwargs: pytest.fail("filtering ran before provisional guard"),
+    )
+    with pytest.raises(ValueError, match="new versioned destination"):
+        generation.finalize_dataset(
+            corpus=None,  # type: ignore[arg-type]
+            dataset_dir=destination,
+            candidates=[],
+            seed=42,
+        )
+    assert _source_hashes(destination) == before
+
+
+def test_finalizer_preserves_manifestless_legacy_final_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Legacy split files remain protected even without a promotion manifest."""
+    from docspilot.eval import generation
+
+    destination = tmp_path / "legacy-final"
+    destination.mkdir()
+    (destination / "header.json").write_text(
+        '{"schema_version":"1.0","files":{"test.jsonl":"legacy"}}',
+        encoding="utf-8",
+    )
+    (destination / "test.jsonl").write_text("legacy test split\n", encoding="utf-8")
+    before = _source_hashes(destination)
+    monkeypatch.setattr(
+        generation,
+        "filter_candidates",
+        lambda *args, **kwargs: pytest.fail("filtering ran before legacy-final guard"),
+    )
+    with pytest.raises(ValueError, match="new versioned destination"):
+        generation.finalize_dataset(
+            corpus=None,  # type: ignore[arg-type]
+            dataset_dir=destination,
+            candidates=[],
+            seed=42,
+        )
+    assert _source_hashes(destination) == before
+
+
+def test_final_manifest_rejects_unsupported_header_schema(tmp_path: Path) -> None:
+    """A recomputed seal cannot authorize an unsupported dataset header schema."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output = tmp_path / "final" / "m4a-reviewed-1"
+    promotion.promote_dataset(
+        source_dir=source, output_dir=output, dataset_version=output.name, apply=True
+    )
+    header_path = output / "header.json"
+    header = json.loads(header_path.read_text(encoding="utf-8"))
+    header["schema_version"] = "2.0"
+    header_path.write_text(json.dumps(header), encoding="utf-8")
+    manifest_path = output / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"]["header.json"] = file_sha256(header_path)
+    manifest["seal_hash"] = calculate_seal_hash(manifest)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema version"):
+        verify_finalized_manifest(output)
+
+
+@pytest.mark.parametrize(
+    ("damage", "message"),
+    [("manifest_version", "incomplete or unrecognized"), ("required_file", "required file hashes")],
+)
+def test_final_manifest_rejects_unsupported_version_and_missing_required_hash(
+    tmp_path: Path, damage: str, message: str
+) -> None:
+    """Manifest version and required file inventory are part of the supported format."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output = tmp_path / "final" / "m4a-reviewed-1"
+    promotion.promote_dataset(
+        source_dir=source, output_dir=output, dataset_version=output.name, apply=True
+    )
+    manifest_path = output / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if damage == "manifest_version":
+        manifest["manifest_version"] = "2.0"
+    else:
+        manifest["files"].pop("test.jsonl")
+    manifest["seal_hash"] = calculate_seal_hash(manifest)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        verify_finalized_manifest(output)
+
+
 def test_published_dataset_loads_but_final_review_refuses_to_modify_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -506,6 +723,51 @@ def test_tuning_only_review_explains_how_to_correct_finalized_version(tmp_path: 
             input_fn=lambda _: "q",
             output=lambda _: None,
         )
+
+
+@pytest.mark.parametrize("mode", ["final", "tuning"])
+def test_both_review_modes_refuse_before_mutable_state_or_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """A sealed refusal precedes item loading, interactive actions and filesystem writes."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output = tmp_path / "final" / "m4a-reviewed-1"
+    promotion.promote_dataset(
+        source_dir=source, output_dir=output, dataset_version=output.name, apply=True
+    )
+    before = {p.name: p.read_bytes() for p in output.iterdir() if p.is_file()}
+    load_calls: list[Path] = []
+    input_calls: list[str] = []
+
+    def fail_load(path: Path, *, final: bool = False) -> list[DatasetItem]:
+        load_calls.append(path)
+        raise AssertionError("mutable item state was loaded before seal refusal")
+
+    monkeypatch.setattr(review, "load_jsonl", fail_load)
+    with pytest.raises(PermissionError, match="new dataset version"):
+        if mode == "final":
+            review.review_dataset(
+                dataset_dir=output,
+                corpus_cache=tmp_path,
+                pins_path=output / "corpus-pins.yaml",
+                reviewer="Tester",
+                final=True,
+                input_fn=lambda prompt: input_calls.append(prompt) or "a",
+                output=lambda _: None,
+            )
+        else:
+            review.review_tuning_only(
+                dataset_dir=output,
+                corpus_cache=tmp_path,
+                pins_path=output / "corpus-pins.yaml",
+                reviewer="Tester",
+                input_fn=lambda prompt: input_calls.append(prompt) or "a",
+                output=lambda _: None,
+            )
+    after = {p.name: p.read_bytes() for p in output.iterdir() if p.is_file()}
+    assert load_calls == []
+    assert input_calls == []
+    assert after == before
 
 
 def test_atomic_publication_failure_cleans_staging(

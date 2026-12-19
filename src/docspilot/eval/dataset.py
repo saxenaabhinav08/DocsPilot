@@ -784,21 +784,47 @@ def load_jsonl(path: Path, *, final: bool = False) -> list[DatasetItem]:
     return items
 
 
-def load_split(dataset_dir: Path, split: Split, *, final: bool = False) -> list[DatasetItem]:
-    """Load one split, keeping the test split sealed unless explicitly authorized."""
+def load_split(
+    dataset_dir: Path,
+    split: Split,
+    *,
+    final: bool = False,
+    allow_unsealed_legacy: bool = False,
+) -> list[DatasetItem]:
+    """Load a split; final data requires a valid seal unless legacy mode is explicit."""
     if split == "test" and not final:
         raise PermissionError("The sealed test split requires the explicit --final flag.")
-    verify_finalized_manifest(dataset_dir)
+    manifest_path = dataset_dir / "manifest.json"
+    try:
+        sealed = verify_finalized_manifest(dataset_dir)
+    except ValueError as error:
+        raise ValueError(f"Final dataset manifest verification failed: {error}") from error
+    if final and not sealed and (not allow_unsealed_legacy or manifest_path.exists()):
+        raise ValueError(
+            "Strict final loading requires a valid finalized manifest and seal; "
+            "allow_unsealed_legacy=True is permitted only when manifest.json is missing."
+        )
     header_path = dataset_dir / "header.json"
     if not header_path.exists():
         raise FileNotFoundError(f"Dataset header is missing: {header_path}")
     header = DatasetHeader.model_validate_json(header_path.read_text(encoding="utf-8"))
+    if header.schema_version != "1.0":
+        raise ValueError(f"Unsupported dataset schema version: {header.schema_version}")
     filename = f"{split}.jsonl"
     path = dataset_dir / filename
     expected = header.files.get(filename)
     if expected is None or file_sha256(path) != expected:
         raise ValueError(f"Dataset hash mismatch for {filename}; restore the sealed file.")
     return load_jsonl(path, final=final)
+
+
+def has_finalization_markers(dataset_dir: Path) -> bool:
+    """Return whether a destination contains final-shaped artifacts that must be preserved."""
+    marker_names = ("manifest.json", "header.json", "test.jsonl")
+    try:
+        return any((dataset_dir / name).exists() for name in marker_names)
+    except OSError:
+        return True
 
 
 def canonical_json_bytes(value: object) -> bytes:
@@ -923,6 +949,8 @@ def verify_finalized_manifest(dataset_dir: Path) -> bool:
         header = DatasetHeader.model_validate_json((dataset_dir / "header.json").read_text())
     except (OSError, ValueError) as error:
         raise ValueError("Final dataset header is invalid") from error
+    if header.schema_version != "1.0":
+        raise ValueError(f"Unsupported dataset schema version: {header.schema_version}")
     if header.dataset_version != manifest_value.get("dataset_version"):
         raise ValueError("Final dataset version does not match its manifest")
     for filename in ("tuning.jsonl", "test.jsonl"):
