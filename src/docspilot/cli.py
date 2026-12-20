@@ -148,6 +148,11 @@ def main() -> None:
     )
     review_parser = subparsers.add_parser("eval-review", help="manually verify dataset items")
     review_parser.add_argument("--reviewer", required=True)
+    review_parser.add_argument("--actor", help="required human actor label for schema-v2 review")
+    review_parser.add_argument(
+        "--corpus-root", type=Path, help="local pinned corpus cache root for schema-v2 evidence"
+    )
+    review_parser.add_argument("--item-id", help="explicitly open a verified or rejected v2 item")
     review_mode = review_parser.add_mutually_exclusive_group()
     review_mode.add_argument("--final", action="store_true")
     review_mode.add_argument("--tuning-only", action="store_true")
@@ -295,6 +300,9 @@ def main() -> None:
                     corpus_cache=root / ".data" / "eval-corpora",
                     pins_path=dataset_dir / "corpus-pins.yaml",
                     reviewer=args.reviewer,
+                    actor=args.actor,
+                    corpus_root=args.corpus_root,
+                    item_id=args.item_id,
                     unanswerable_only=args.unanswerable_only,
                 )
             else:

@@ -661,18 +661,55 @@ def review_tuning_only(
     input_fn: Callable[[str], str] = input,
     output: Callable[[str], None] = print,
     unanswerable_only: bool = False,
+    actor: str | None = None,
+    corpus_root: Path | None = None,
+    item_id: str | None = None,
 ) -> int:
     """Review tuning items, optionally restricting the queue to unanswerables."""
     if not reviewer.strip():
         raise ValueError("Reviewer name must not be empty")
     header_path = dataset_dir / "header.json"
     if _dataset_is_sealed(dataset_dir):
-        raise PermissionError(_FINAL_DATASET_IMMUTABLE)
+        if not header_path.is_file() or (dataset_dir / "manifest.json").exists():
+            raise PermissionError(_FINAL_DATASET_IMMUTABLE)
+        try:
+            dispatch_header = json.loads(header_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise PermissionError(_FINAL_DATASET_IMMUTABLE) from error
+        if not isinstance(dispatch_header, dict) or dispatch_header.get("schema_version") != "2.0":
+            raise PermissionError(_FINAL_DATASET_IMMUTABLE)
+        if actor is None or not actor.strip():
+            raise ValueError("A non-empty --actor is required for schema-v2 review")
+        from docspilot.eval.review_v2 import interactive_review
+
+        summary = interactive_review(
+            dataset_dir,
+            actor=actor,
+            corpus_root=corpus_root or corpus_cache,
+            item_id=item_id,
+            input_fn=input_fn,
+            output=output,
+        )
+        return int(summary["verified"])
     if not header_path.exists():
         raise FileNotFoundError("Dataset is not generated yet; run eval-prepare first.")
     header_data = json.loads(header_path.read_text(encoding="utf-8"))
     if isinstance(header_data, dict) and header_data.get("schema_version") == "2.0":
-        raise ValueError("Schema-v2 review is disabled until Phase 2B")
+        if (dataset_dir / "manifest.json").exists():
+            raise PermissionError(_FINAL_DATASET_IMMUTABLE)
+        if actor is None or not actor.strip():
+            raise ValueError("A non-empty --actor is required for schema-v2 review")
+        from docspilot.eval.review_v2 import interactive_review
+
+        summary = interactive_review(
+            dataset_dir,
+            actor=actor,
+            corpus_root=corpus_root or corpus_cache,
+            item_id=item_id,
+            input_fn=input_fn,
+            output=output,
+        )
+        return int(summary["verified"])
     optional_count_keys = (
         "counts",
         "split_counts",

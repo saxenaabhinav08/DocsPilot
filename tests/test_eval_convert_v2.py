@@ -183,13 +183,18 @@ def test_converted_provisional_stays_refused_by_v1_review_and_promotion(tmp_path
         output_dir=tmp_path / "converted",
         timestamp=datetime(2026, 5, 1, tzinfo=UTC),
     )
-    with pytest.raises(PermissionError):
+    assert (
         review_tuning_only(
             dataset_dir=converted,
             corpus_cache=tmp_path / "cache",
             pins_path=converted / "corpus-pins.yaml",
             reviewer="Fixture",
+            actor="Fixture",
+            input_fn=lambda _: "q",
+            output=lambda _: None,
         )
+        == 0
+    )
     with pytest.raises(ValueError, match="Schema-v2 promotion is disabled"):
         plan_promotion(
             source_dir=converted,

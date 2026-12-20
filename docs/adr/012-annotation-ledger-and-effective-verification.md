@@ -137,6 +137,18 @@ not require an answer-supporting quote. Historical v1 decisions and legacy binar
 context only. An actor label is recorded but does not cryptographically establish human identity.
 The command/UI integration is deferred to Stage 2.3b.
 
+## Stage 2.3b interactive loop
+
+The existing `eval-review --tuning-only` interface dispatches schema-v2 provisional inputs to
+the ledger-backed review loop while preserving the v1 path. V2 requires an actor label and accepts
+an optional explicit item ID for reinstatement or correction. Verification confirms a displayed
+revision hash, occurrence hash, and policy version; the typed hash prefix must be at least twelve
+characters. EOF, interruption, and incomplete annotation prompts publish no event. Summaries are
+replayed from the ledger and distinguish effective verification, resolved class-D items, verified
+class-D items, unresolved and rejected items, and counts by answerability class. The mandatory
+excluded candidate remains in historical provenance but is omitted from ordinary review planning.
+Actor labels are audit data, not cryptographic identity proofs.
+
 ## Stage 2.3a review core
 
 The v2 review library validates converted provisional artifacts and initial ledger revisions before

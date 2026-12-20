@@ -57,11 +57,13 @@ def converted(tmp_path: Path) -> Path:
             generated_with=GeneratedWith(provider="fixture", model="fixture", prompt_hash="a" * 64),
             corpus_version_value="fixture-corpus",
         )
+        if index == 2:
+            item = item.model_copy(update={"split": "test"})
         items.append(item)
-    write_jsonl(source / "tuning.jsonl", items)
-    write_jsonl(source / "test.jsonl", [])
+    write_jsonl(source / "tuning.jsonl", [item for item in items if item.split == "tuning"])
+    write_jsonl(source / "test.jsonl", [item for item in items if item.split == "test"])
     (source / "review_decisions.jsonl").write_text(
-        '{"item_id":"' + items[1].id + '","action":"accepted","reviewer":"Earlier"}\n',
+        '{"item_id":"' + items[2].id + '","action":"accepted","reviewer":"Earlier"}\n',
         encoding="utf-8",
     )
     (source / "corpus-pins.yaml").write_text("sources: {}\n", encoding="utf-8")
@@ -115,6 +117,7 @@ def test_queue_and_actions_are_ledger_only(tmp_path: Path, monkeypatch: pytest.M
         for item_id, state_item in state.items.items()
         if state_item.snapshot.legacy_answerable is False
     )
+    assert state.items[ids[1]].snapshot.split == "test"
     item_id = ids[0]
     apply_annotate(
         directory,
@@ -243,6 +246,47 @@ def test_empty_actor_is_rejected_without_event(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="actor"):
         apply_reject(directory, item_id, " ")
     assert len(replay(directory / "ledger").events) == before
+
+
+def test_class_f_and_unintended_class_e_cannot_be_verified(tmp_path: Path) -> None:
+    directory = converted(tmp_path)
+    item_id = build_queue(directory)[1]
+    with pytest.raises(ValueError, match="Class E"):
+        apply_annotate(
+            directory,
+            item_id,
+            "Abhi",
+            {
+                "category": "factual_lookup",
+                "answerability_class": "E",
+                "expected_behavior": "clarification",
+                "reference_answer": "Which version?",
+                "gold_evidence": [],
+            },
+        )
+    apply_annotate(
+        directory,
+        item_id,
+        "Abhi",
+        {
+            "category": "factual_lookup",
+            "answerability_class": "F",
+            "expected_behavior": None,
+            "reference_answer": "",
+            "gold_evidence": [],
+        },
+    )
+    entry = replay(directory / "ledger").items[item_id]
+    with pytest.raises(ValueError, match="final-eligible"):
+        apply_verify(
+            directory,
+            item_id,
+            "Abhi",
+            entry.revision_hash,
+            confirm_revision_event_hash=entry.revision_event_hash,
+            confirm_policy_version=entry.answerability_policy_version,
+            corpus_root=tmp_path / "fixture-corpus",
+        )
 
 
 def test_v1_and_manifest_bearing_inputs_are_refused(tmp_path: Path) -> None:

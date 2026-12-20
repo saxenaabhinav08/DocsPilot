@@ -611,7 +611,7 @@ def test_review_commands_remain_v1_only_for_v2_headers(
     )
     (tmp_path / "header.json").write_text(header.model_dump_json(), encoding="utf-8")
     monkeypatch.setattr(review, "_dataset_is_sealed", lambda path: False)
-    with pytest.raises(ValueError, match="Phase 2B"):
+    with pytest.raises(ValueError, match="Phase 2B|conversion_provenance"):
         if review_mode == "final":
             review.review_dataset(
                 dataset_dir=tmp_path,
@@ -628,6 +628,7 @@ def test_review_commands_remain_v1_only_for_v2_headers(
                 corpus_cache=tmp_path,
                 pins_path=tmp_path / "pins.yaml",
                 reviewer="Tester",
+                actor="Tester",
                 input_fn=lambda _: pytest.fail("v2 review must refuse before input"),
                 output=lambda _: None,
             )

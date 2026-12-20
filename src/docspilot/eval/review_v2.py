@@ -27,6 +27,8 @@ from docspilot.eval.ledger import (
     replay,
 )
 
+MANDATORY_EXCLUDED_ITEM_ID = "9c3c8721ccc37b35b4dc"
+
 
 def _converted_state(dataset_dir: Path) -> tuple[DatasetHeaderV2, list[DatasetItemV2], LedgerState]:
     """Validate converted provisional artifacts and their initial ledger correspondence."""
@@ -88,7 +90,11 @@ def _converted_state(dataset_dir: Path) -> tuple[DatasetHeaderV2, list[DatasetIt
 def build_queue(dataset_dir: Path) -> list[str]:
     """Return deterministic item ids, prioritizing legacy unanswerables and test split."""
     _, items, state = _converted_state(dataset_dir)
-    eligible = [item for item in items if _queue_item(state.items[item.id])]
+    eligible = [
+        item
+        for item in items
+        if item.id != MANDATORY_EXCLUDED_ITEM_ID and _queue_item(state.items[item.id])
+    ]
 
     def priority(item: DatasetItemV2) -> int:
         if item.answerability_class is None and item.legacy_answerable is False:
@@ -292,6 +298,153 @@ def apply_reinstate(
         make_reinstatement_spec(state, item_id=item_id, actor=actor),
         clock=clock,
     )
+
+
+def interactive_review(
+    dataset_dir: Path,
+    *,
+    actor: str,
+    corpus_root: Path,
+    item_id: str | None = None,
+    input_fn: Callable[[str], str] = input,
+    output: Callable[[str], None] = print,
+    clock: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """Run a scripted or terminal v2 review loop; publish only complete ledger events."""
+    if not actor.strip():
+        raise ValueError("A non-empty --actor is required for schema-v2 review")
+    if item_id == MANDATORY_EXCLUDED_ITEM_ID:
+        raise ValueError("The mandatory excluded candidate is not eligible for review planning")
+    queue = [item_id] if item_id is not None else build_queue(dataset_dir)
+    counts = _summary(dataset_dir)
+    output("V2 review summary: " + json.dumps(counts, sort_keys=True))
+    position = 0
+    while position < len(queue):
+        current_id = queue[position]
+        state = replay(dataset_dir / "ledger")
+        entry = _current(state, current_id)
+        view = item_view(dataset_dir, current_id, corpus_root)
+        if view["context_only"] is not None:
+            view["context_only"]["label"] = "historical context, not verification"
+        progress = _summary(dataset_dir)
+        output(
+            f"{position + 1}/{len(queue)} resolved={progress['resolved']} "
+            f"verified={progress['verified']} rejected={progress['rejected']}"
+        )
+        output(json.dumps(view, sort_keys=True, indent=2))
+        try:
+            action = (
+                input_fn("[a]nnotate [v]erify [r]eject [i]reinstate [s]kip [q]uit: ")
+                .strip()
+                .lower()
+            )
+            if action in {"q", "quit"}:
+                break
+            if action in {"s", "skip"}:
+                position += 1
+                continue
+            if action in {"i", "reinstate"}:
+                apply_reinstate(dataset_dir, current_id, actor, clock)
+            elif action in {"r", "reject"}:
+                apply_reject(dataset_dir, current_id, actor, clock)
+            elif action in {"v", "verify"}:
+                output(
+                    f"Confirm full revision hash {entry.revision_hash}; "
+                    f"occurrence {entry.revision_event_hash}; "
+                    f"policy {entry.answerability_policy_version}."
+                )
+                typed = input_fn(
+                    "Type the full hash or an unambiguous prefix (or 'yes <hash>'): "
+                ).strip()
+                typed_hash = typed[4:].strip() if typed.lower().startswith("yes ") else typed
+                if len(typed_hash) < 12 or not entry.revision_hash.startswith(typed_hash):
+                    output(
+                        "Verification confirmation did not match the displayed revision; "
+                        "no event written."
+                    )
+                    continue
+                apply_verify(
+                    dataset_dir,
+                    current_id,
+                    actor,
+                    entry.revision_hash,
+                    clock,
+                    confirm_revision_event_hash=entry.revision_event_hash,
+                    confirm_policy_version=entry.answerability_policy_version,
+                    corpus_root=corpus_root,
+                )
+            elif action in {"a", "annotate"}:
+                category = (
+                    input_fn(f"Category [{entry.snapshot.category or ''}]: ").strip()
+                    or entry.snapshot.category
+                )
+                answerability_class = (
+                    input_fn(f"Class [{entry.snapshot.answerability_class or ''}]: ").strip()
+                    or entry.snapshot.answerability_class
+                )
+                expected_behavior = (
+                    input_fn(f"Behavior [{entry.snapshot.expected_behavior or ''}]: ").strip()
+                    or entry.snapshot.expected_behavior
+                )
+                reference_answer = (
+                    input_fn("Reference answer [blank keeps current]: ").strip()
+                    or entry.snapshot.reference_answer
+                )
+                evidence_text = input_fn("Evidence JSON array [blank keeps current]: ").strip()
+                evidence = (
+                    entry.snapshot.gold_evidence if not evidence_text else json.loads(evidence_text)
+                )
+                apply_annotate(
+                    dataset_dir,
+                    current_id,
+                    actor,
+                    {
+                        "category": category,
+                        "answerability_class": answerability_class,
+                        "expected_behavior": expected_behavior,
+                        "reference_answer": reference_answer,
+                        "gold_evidence": evidence,
+                    },
+                    clock,
+                )
+            else:
+                output("Invalid action; choose a, v, r, i, s, or q.")
+                continue
+        except (EOFError, KeyboardInterrupt):
+            output("Input ended; no incomplete action was published.")
+            break
+        except (ValueError, json.JSONDecodeError) as error:
+            output(f"Action refused: {error}")
+            continue
+        position += 1
+    result = _summary(dataset_dir)
+    output("V2 review summary: " + json.dumps(result, sort_keys=True))
+    return result
+
+
+def _summary(dataset_dir: Path) -> dict[str, Any]:
+    """Summarize effective state reconstructed from the ledger."""
+    state = _converted_state(dataset_dir)[2]
+    by_class: dict[str, int] = {}
+    active = [item for item in state.items.values() if item.status != "rejected"]
+    for item in active:
+        key = item.snapshot.answerability_class or "unresolved"
+        by_class[key] = by_class.get(key, 0) + 1
+    return {
+        "verified": sum(item.effective_verified for item in state.items.values()),
+        "class_d": sum(
+            item.status in {"resolved", "verified"} and item.snapshot.answerability_class == "D"
+            for item in state.items.values()
+        ),
+        "verified_class_d": sum(
+            item.effective_verified and item.snapshot.answerability_class == "D"
+            for item in state.items.values()
+        ),
+        "unresolved": sum(item.status == "unresolved" for item in state.items.values()),
+        "rejected": sum(item.status == "rejected" for item in state.items.values()),
+        "resolved_by_class": by_class,
+        "resolved": sum(item.status in {"resolved", "verified"} for item in state.items.values()),
+    }
 
 
 def _current(state: LedgerState, item_id: str) -> ItemLedgerState:
