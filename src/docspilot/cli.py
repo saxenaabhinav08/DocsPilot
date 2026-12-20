@@ -157,6 +157,14 @@ def main() -> None:
         action="store_true",
         help="review only undecided unanswerable items in tuning-only mode",
     )
+    convert_parser = subparsers.add_parser(
+        "eval-convert-v2", help="create a schema-v2 provisional copy of a v1 dataset"
+    )
+    convert_parser.add_argument("--source-dir", type=Path, required=True)
+    convert_parser.add_argument("--output-dir", type=Path, required=True)
+    convert_parser.add_argument(
+        "--timestamp", help="explicit UTC ISO timestamp for reproducible conversion"
+    )
     stats_parser = subparsers.add_parser(
         "eval-dataset-stats", help="regenerate dataset inventory counts from JSONL"
     )
@@ -300,6 +308,32 @@ def main() -> None:
         except (PermissionError, RuntimeError, ValueError, FileNotFoundError) as error:
             print(f"Dataset review stopped: {error}", file=sys.stderr)
             raise SystemExit(2) from error
+    elif args.command == "eval-convert-v2":
+        from datetime import datetime
+
+        from docspilot.eval.convert_v2 import convert_v1_dataset
+
+        try:
+            timestamp = (
+                datetime.fromisoformat(args.timestamp.replace("Z", "+00:00"))
+                if args.timestamp
+                else None
+            )
+            destination = convert_v1_dataset(
+                source_dir=args.source_dir,
+                output_dir=args.output_dir,
+                timestamp=timestamp,
+            )
+        except (
+            FileExistsError,
+            FileNotFoundError,
+            PermissionError,
+            RuntimeError,
+            ValueError,
+        ) as error:
+            print(f"Dataset conversion stopped: {error}", file=sys.stderr)
+            raise SystemExit(2) from error
+        print(f"Created schema-v2 provisional dataset: {destination}")
     elif args.command == "eval-dataset-stats":
         if not args.final:
             parser.error("dataset inventory includes sealed test data; pass --final explicitly")

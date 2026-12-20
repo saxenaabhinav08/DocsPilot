@@ -105,3 +105,21 @@ standalone ledger can validate events and report effective state, while v1 workf
 Stage 2 must connect human review without rewriting item files. Stage 3 must resolve and seal the
 ledger, enforce class-D quotas, and retain strict v1/v2 compatibility. No dataset files, manifest,
 CLI, review behavior, promotion path, or final loader are changed by Stage 1.
+
+## Stage 2.2 conversion publication
+
+`eval-convert-v2` converts only a schema-v1 source into a new schema-v2 provisional directory.
+It refuses an existing destination before reading the source, builds in a sibling staging
+directory, fingerprints source files and checks them again before publication, then publishes with
+`os.rename`. Failure before publication removes only the owned staging directory. The source is
+never changed. Immediately before rename the destination is checked again; on Windows rename
+refuses an existing destination. On POSIX, two simultaneous conversions to the same path retain a
+residual race in which rename may replace a concurrently-created empty directory. This is not
+claimed as portable atomic no-overwrite protection.
+
+Conversion creates unresolved v2 snapshots and initial annotation-revision events in deterministic
+source order. V1 verification flags and the historical decision log are provenance only; the log
+is copied byte-for-byte and never replayed into the ledger. Canonical v1 record fingerprints are
+kept distinct from hashes of original JSONL lines and whole source files. Candidate
+`9c3c8721ccc37b35b4dc` remains in provenance and is not removed or made eligible by conversion;
+its mandatory exclusion is a downstream planning and promotion requirement.
