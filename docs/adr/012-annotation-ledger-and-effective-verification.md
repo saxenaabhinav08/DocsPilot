@@ -123,3 +123,29 @@ is copied byte-for-byte and never replayed into the ledger. Canonical v1 record 
 kept distinct from hashes of original JSONL lines and whole source files. Candidate
 `9c3c8721ccc37b35b4dc` remains in provenance and is not removed or made eligible by conversion;
 its mandatory exclusion is a downstream planning and promotion requirement.
+
+## Stage 2.3a review core
+
+The v2 review library validates converted provisional artifacts and initial ledger revisions before
+returning a queue or accepting an action. It emits immutable ledger events only; item files,
+headers, counts, conversion provenance, and historical decision logs remain unchanged. Queue order
+prioritizes unresolved legacy-unanswerables, then test-split items, then the remaining source-order
+items; rejected and effectively verified items are omitted. A verification caller confirms the
+current semantic revision hash, occurrence hash, and answerability policy version separately.
+Evidence must resolve against the pinned local corpus before verification; class-D abstention does
+not require an answer-supporting quote. Historical v1 decisions and legacy binary labels remain
+context only. An actor label is recorded but does not cryptographically establish human identity.
+The command/UI integration is deferred to Stage 2.3b.
+
+## Stage 2.3a review core
+
+The v2 review library validates converted provisional artifacts and initial ledger revisions before
+returning a queue or accepting an action. It emits immutable ledger events only; item files,
+headers, counts, conversion provenance, and historical decision logs remain unchanged. Queue order
+prioritizes unresolved legacy-unanswerables, then test-split items, then the remaining source-order
+items; rejected and effectively verified items are omitted. A verification caller confirms the
+current semantic revision hash, occurrence hash, and answerability policy version separately.
+Evidence must resolve against the pinned local corpus before verification; class-D abstention does
+not require an answer-supporting quote. Historical v1 decisions and legacy binary labels remain
+context only. An actor label is recorded but does not cryptographically establish human identity.
+The command/UI integration is deferred to Stage 2.3b.
