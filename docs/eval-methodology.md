@@ -84,6 +84,16 @@ class D and resolve verification through its annotation ledger. Promotion thresh
 in this phase. V2 finalization, promotion, and review are disabled until that ledger and final
 provenance are implemented. The manifest schema and canonical seal are unchanged.
 
+### Phase 2B Stage 1 annotation ledger
+
+Schema-v2 annotation history is represented by a standalone, versioned hash-chained ledger. A
+verification event binds to both the semantic revision fingerprint and the current revision event;
+historical v1 decisions, AI recommendations, and mechanical validation do not establish effective
+v2 verification. Hashes detect corruption and inconsistent history, not reviewer identity or
+authorship. An internally valid ledger prefix cannot prove that its final events were not deleted;
+the later v2 finalized manifest must bind the complete ledger, event count, and terminal event
+hash. Stage 1 does not wire the library into review or promotion and does not alter any dataset.
+
 ## Corpus and splits
 
 `evals/datasets/corpus-pins.yaml` records each source repository's full commit SHA, upstream
