@@ -24,6 +24,7 @@ from docspilot.eval.review_v2 import (
     apply_reject,
     apply_verify,
     build_queue,
+    interactive_review,
     item_view,
 )
 
@@ -286,6 +287,251 @@ def test_class_f_and_unintended_class_e_cannot_be_verified(tmp_path: Path) -> No
             confirm_revision_event_hash=entry.revision_event_hash,
             confirm_policy_version=entry.answerability_policy_version,
             corpus_root=tmp_path / "fixture-corpus",
+        )
+
+
+@pytest.mark.parametrize("hash_length", [12, 64])
+def test_interactive_annotate_then_separate_full_and_prefix_verify(
+    tmp_path: Path, hash_length: int
+) -> None:
+    directory = converted(tmp_path)
+    item_id = build_queue(directory)[0]
+    immutable = {
+        name: (directory / name).read_bytes()
+        for name in (
+            "tuning.jsonl",
+            "test.jsonl",
+            "header.json",
+            "counts.json",
+            "review_decisions.jsonl",
+            "conversion_provenance.json",
+        )
+    }
+    prompts = iter(["a", "factual_lookup", "D", "evidence_based_abstention", "", "", "q"])
+    interactive_review(
+        directory,
+        actor="Abhi",
+        corpus_root=tmp_path / "missing",
+        item_id=item_id,
+        input_fn=lambda _: next(prompts),
+        output=lambda _: None,
+    )
+    state = replay(directory / "ledger")
+    revision = state.items[item_id]
+    typed = iter(["v", revision.revision_hash[:hash_length], "q"])
+    interactive_review(
+        directory,
+        actor="Abhi",
+        corpus_root=tmp_path / "missing",
+        item_id=item_id,
+        input_fn=lambda _: next(typed),
+        output=lambda _: None,
+    )
+    target_events = [
+        event.event_type
+        for event in replay(directory / "ledger").events
+        if event.item_id == item_id
+    ]
+    assert target_events == ["annotation_revision", "annotation_revision", "verification"]
+    assert replay(directory / "ledger").items[item_id].effective_verified
+    prompts = iter(
+        ["a", "factual_lookup", "D", "evidence_based_abstention", "Changed answer", "", "q"]
+    )
+    interactive_review(
+        directory,
+        actor="Abhi",
+        corpus_root=tmp_path / "missing",
+        item_id=item_id,
+        input_fn=lambda _: next(prompts),
+        output=lambda _: None,
+    )
+    assert not replay(directory / "ledger").items[item_id].effective_verified
+    assert {name: (directory / name).read_bytes() for name in immutable} == immutable
+
+
+@pytest.mark.parametrize("bad_confirmation", ["wrong-hash", "a", "", "yes"])
+def test_interactive_bad_verification_confirmation_writes_nothing(
+    tmp_path: Path, bad_confirmation: str
+) -> None:
+    directory = converted(tmp_path)
+    item_id = build_queue(directory)[0]
+    before = len(replay(directory / "ledger").events)
+    responses = iter(["v", bad_confirmation, "q"])
+    interactive_review(
+        directory,
+        actor="Abhi",
+        corpus_root=tmp_path / "missing",
+        item_id=item_id,
+        input_fn=lambda _: next(responses),
+        output=lambda _: None,
+    )
+    assert len(replay(directory / "ledger").events) == before
+
+
+@pytest.mark.parametrize("signal", [EOFError, KeyboardInterrupt])
+def test_interactive_eof_or_interrupt_during_annotation_is_clean(
+    tmp_path: Path, signal: type[BaseException]
+) -> None:
+    directory = converted(tmp_path)
+    item_id = build_queue(directory)[0]
+    before = len(replay(directory / "ledger").events)
+    responses = iter(["a", "factual_lookup", "D"])
+
+    def interrupted(_: str) -> str:
+        try:
+            return next(responses)
+        except StopIteration as error:
+            raise signal from error
+
+    result = interactive_review(
+        directory,
+        actor="Abhi",
+        corpus_root=tmp_path / "missing",
+        item_id=item_id,
+        input_fn=interrupted,
+        output=lambda _: None,
+    )
+    assert result["unresolved"] == 3
+    assert len(replay(directory / "ledger").events) == before
+
+
+def test_interactive_skip_quit_and_invalid_action_write_nothing(tmp_path: Path) -> None:
+    directory = converted(tmp_path)
+    before = len(replay(directory / "ledger").events)
+    responses = iter(["bad", "s", "q"])
+    interactive_review(
+        directory,
+        actor="Abhi",
+        corpus_root=tmp_path / "missing",
+        input_fn=lambda _: next(responses),
+        output=lambda _: None,
+    )
+    assert len(replay(directory / "ledger").events) == before
+
+
+def test_interactive_explicit_reject_reinstate_and_unknown_id(tmp_path: Path) -> None:
+    directory = converted(tmp_path)
+    item_id = build_queue(directory)[0]
+    interactive_review(
+        directory,
+        actor="Abhi",
+        corpus_root=tmp_path / "missing",
+        item_id=item_id,
+        input_fn=lambda _: "r",
+        output=lambda _: None,
+    )
+    assert replay(directory / "ledger").items[item_id].status == "rejected"
+    interactive_review(
+        directory,
+        actor="Abhi",
+        corpus_root=tmp_path / "missing",
+        item_id=item_id,
+        input_fn=lambda _: "i",
+        output=lambda _: None,
+    )
+    assert replay(directory / "ledger").items[item_id].status == "unresolved"
+    with pytest.raises(ValueError, match="Unknown v2 review item"):
+        interactive_review(
+            directory,
+            actor="Abhi",
+            corpus_root=tmp_path / "missing",
+            item_id="missing-id",
+            output=lambda _: None,
+        )
+
+
+def test_interactive_invalid_annotation_reprompts_without_publication(tmp_path: Path) -> None:
+    directory = converted(tmp_path)
+    item_id = build_queue(directory)[0]
+    before = len(replay(directory / "ledger").events)
+    prompts = iter(
+        [
+            "a",
+            "unanswerable",
+            "Z",
+            "bad-behavior",
+            "answer",
+            "[]",
+            "q",
+        ]
+    )
+    interactive_review(
+        directory,
+        actor="Abhi",
+        corpus_root=tmp_path / "missing",
+        item_id=item_id,
+        input_fn=lambda _: next(prompts),
+        output=lambda _: None,
+    )
+    assert len(replay(directory / "ledger").events) == before
+
+
+def test_interactive_summary_distinguishes_class_d_from_c_partial(tmp_path: Path) -> None:
+    import json
+
+    directory = converted(tmp_path)
+    ids = build_queue(directory)
+    output: list[str] = []
+    for item_id, category, klass, behavior, answer in (
+        (ids[0], "factual_lookup", "D", "evidence_based_abstention", ""),
+        (ids[1], "factual_lookup", "C", "partial_with_uncertainty", "Partial."),
+    ):
+        prompts = iter(["a", category, klass, behavior, answer, "", "q"])
+        interactive_review(
+            directory,
+            actor="Abhi",
+            corpus_root=tmp_path / "missing",
+            item_id=item_id,
+            input_fn=lambda _, prompts=prompts: next(prompts),
+            output=output.append,
+        )
+    summary = json.loads(
+        next(
+            line.removeprefix("V2 review summary: ")
+            for line in reversed(output)
+            if line.startswith("V2 review summary:")
+        )
+    )
+    assert summary["class_d"] == 1
+    assert summary["resolved_by_class"]["C"] == 1
+    assert summary["resolved_by_class"]["D"] == 1
+    assert summary["unresolved"] == 1
+    assert summary["verified"] == 0
+
+
+def test_v2_actor_is_required_before_loading_review_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import docspilot.eval.review_v2 as review_v2
+
+    monkeypatch.setattr(
+        review_v2, "_converted_state", lambda _: pytest.fail("review state must not be read")
+    )
+    with pytest.raises(ValueError, match="--actor"):
+        interactive_review(tmp_path, actor="", corpus_root=tmp_path, output=lambda _: None)
+
+
+@pytest.mark.parametrize("actor", [None, ""])
+def test_tuning_review_requires_actor_for_v2_before_interactive_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, actor: str | None
+) -> None:
+    import docspilot.eval.review_v2 as review_v2
+    from docspilot.eval import review
+
+    directory = converted(tmp_path)
+    monkeypatch.setattr(
+        review_v2,
+        "interactive_review",
+        lambda *args, **kwargs: pytest.fail("interactive loop must not start without actor"),
+    )
+    with pytest.raises(ValueError, match="--actor"):
+        review.review_tuning_only(
+            dataset_dir=directory,
+            corpus_cache=tmp_path / "cache",
+            pins_path=directory / "corpus-pins.yaml",
+            reviewer="Abhi",
+            actor=actor,
+            output=lambda _: None,
         )
 
 
