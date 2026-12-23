@@ -276,6 +276,45 @@ def _replace_prepared_directory(source: Path, destination: Path) -> None:
                 ) from error
 
 
+def _rename_prepared_directory(source: Path, destination: Path) -> None:
+    """Retry transient Windows sharing failures without changing rename semantics.
+
+    This keeps ``os.rename``'s destination behavior for callers that must not
+    replace an existing directory. Checks reduce, but do not eliminate, the
+    check-then-rename race on POSIX when another process creates an empty target.
+    """
+    if sys.platform != "win32":
+        os.rename(source, destination)
+        return
+
+    for attempt in range(len(_WINDOWS_RENAME_DELAYS_SECONDS) + 1):
+        try:
+            os.rename(source, destination)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) != 5 or attempt == len(
+                _WINDOWS_RENAME_DELAYS_SECONDS
+            ):
+                raise
+            if os.path.lexists(destination):
+                raise FileExistsError(
+                    f"Prepared output appeared during rename retry: {destination}"
+                ) from error
+            if not source.is_dir():
+                raise FileNotFoundError(
+                    f"Prepared staging directory disappeared during rename retry: {source}"
+                ) from error
+            time.sleep(_WINDOWS_RENAME_DELAYS_SECONDS[attempt])
+            if os.path.lexists(destination):
+                raise FileExistsError(
+                    f"Prepared output appeared during rename retry: {destination}"
+                ) from error
+            if not source.is_dir():
+                raise FileNotFoundError(
+                    f"Prepared staging directory disappeared during rename retry: {source}"
+                ) from error
+
+
 def _sha256(path: Path) -> str:
     """Hash a file without modifying it."""
     return hashlib.sha256(path.read_bytes()).hexdigest()

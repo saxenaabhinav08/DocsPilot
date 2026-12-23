@@ -35,6 +35,7 @@ from docspilot.eval.ledger import (
     make_revision_spec,
     replay,
 )
+from docspilot.eval.prepare import _rename_prepared_directory
 
 POLICY_VERSION = ANSWERABILITY_POLICY_VERSION
 TOOL_VERSION = "2.2"
@@ -190,7 +191,7 @@ def convert_v1_dataset(
             raise FileExistsError(
                 f"Conversion destination appeared before publication: {output_dir}"
             )
-        os.rename(staging, output_dir)
+        _rename_prepared_directory(staging, output_dir)
         published = True
 
         parsed_header = load_dataset_header(output_dir / "header.json")

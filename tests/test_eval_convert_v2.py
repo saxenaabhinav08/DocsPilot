@@ -22,6 +22,7 @@ from docspilot.eval.dataset import (
     write_jsonl,
 )
 from docspilot.eval.ledger import replay
+from docspilot.eval.prepare import _rename_prepared_directory
 from docspilot.eval.promotion import plan_promotion
 from docspilot.eval.review import review_tuning_only
 
@@ -232,3 +233,147 @@ def test_destination_created_before_rename_is_not_overwritten(
             source_dir=source, output_dir=destination, timestamp=datetime(2026, 5, 1, tzinfo=UTC)
         )
         assert result.is_dir()
+
+
+def test_rename_retry_transient_winerror_5_then_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import docspilot.eval.prepare as prepare
+
+    monkeypatch.setattr(prepare.sys, "platform", "win32")
+    source = tmp_path / "stage"
+    source.mkdir()
+    (source / "payload").write_bytes(b"complete")
+    destination = tmp_path / "published"
+    real_rename = prepare.os.rename
+    attempts = 0
+    delays: list[float] = []
+
+    def transient(source_path: object, destination_path: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            error = PermissionError("sharing violation")
+            error.winerror = 5  # type: ignore[attr-defined]
+            raise error
+        real_rename(source_path, destination_path)
+
+    monkeypatch.setattr(prepare.os, "rename", transient)
+    monkeypatch.setattr(prepare.time, "sleep", delays.append)
+    _rename_prepared_directory(source, destination)
+    assert attempts == 2
+    assert delays == [0.05]
+    assert (destination / "payload").read_bytes() == b"complete"
+
+
+def test_rename_retry_persistent_winerror_5_is_bounded_and_preserves_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import docspilot.eval.prepare as prepare
+
+    monkeypatch.setattr(prepare.sys, "platform", "win32")
+    source = tmp_path / "stage"
+    source.mkdir()
+    destination = tmp_path / "published"
+    attempts = 0
+    delays: list[float] = []
+    final_error: PermissionError | None = None
+
+    def persistent(_: object, __: object) -> None:
+        nonlocal attempts, final_error
+        attempts += 1
+        error = PermissionError("persistent sharing violation")
+        error.winerror = 5  # type: ignore[attr-defined]
+        final_error = error
+        raise error
+
+    monkeypatch.setattr(prepare.os, "rename", persistent)
+    monkeypatch.setattr(prepare.time, "sleep", delays.append)
+    with pytest.raises(PermissionError, match="persistent sharing violation") as caught:
+        _rename_prepared_directory(source, destination)
+    assert caught.value is final_error
+    assert attempts == 5
+    assert delays == [0.05, 0.1, 0.2, 0.4]
+    assert source.is_dir() and not destination.exists()
+
+
+def test_rename_retry_stops_if_destination_appears_during_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import docspilot.eval.prepare as prepare
+
+    monkeypatch.setattr(prepare.sys, "platform", "win32")
+    source = tmp_path / "stage"
+    source.mkdir()
+    destination = tmp_path / "published"
+    attempts = 0
+
+    def fail_once(_: object, __: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        error = PermissionError("sharing violation")
+        error.winerror = 5  # type: ignore[attr-defined]
+        raise error
+
+    def create_destination(_: float) -> None:
+        destination.mkdir()
+        (destination / "keep").write_bytes(b"existing")
+
+    monkeypatch.setattr(prepare.os, "rename", fail_once)
+    monkeypatch.setattr(prepare.time, "sleep", create_destination)
+    with pytest.raises(FileExistsError):
+        _rename_prepared_directory(source, destination)
+    assert attempts == 1
+    assert (destination / "keep").read_bytes() == b"existing"
+    assert source.is_dir()
+
+
+def test_rename_retry_does_not_retry_non_winerror_or_non_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import docspilot.eval.prepare as prepare
+
+    source = tmp_path / "stage"
+    source.mkdir()
+    destination = tmp_path / "published"
+    attempts = 0
+    delays: list[float] = []
+
+    def failure(_: object, __: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        error = PermissionError("other permission failure")
+        error.winerror = 32  # type: ignore[attr-defined]
+        raise error
+
+    monkeypatch.setattr(prepare.os, "rename", failure)
+    monkeypatch.setattr(prepare.time, "sleep", delays.append)
+    monkeypatch.setattr(prepare.sys, "platform", "win32")
+    with pytest.raises(PermissionError, match="other permission failure"):
+        _rename_prepared_directory(source, destination)
+    assert attempts == 1 and delays == []
+
+    attempts = 0
+    monkeypatch.setattr(prepare.sys, "platform", "linux")
+    with pytest.raises(PermissionError):
+        _rename_prepared_directory(source, destination)
+    assert attempts == 1 and delays == []
+
+
+def test_rename_retry_does_not_retry_non_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import docspilot.eval.prepare as prepare
+
+    monkeypatch.setattr(prepare.sys, "platform", "win32")
+    attempts = 0
+
+    def failure(_: object, __: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise OSError("invalid path")
+
+    monkeypatch.setattr(prepare.os, "rename", failure)
+    with pytest.raises(OSError, match="invalid path"):
+        _rename_prepared_directory(tmp_path / "stage", tmp_path / "published")
+    assert attempts == 1
