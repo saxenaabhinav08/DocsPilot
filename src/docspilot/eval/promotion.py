@@ -18,21 +18,28 @@ from docspilot.eval.dataset import (
     DatasetHeader,
     DatasetHeaderV2,
     DatasetItem,
+    DatasetItemV2,
     calculate_seal_hash,
     canonical_json_bytes,
     count_items,
     file_sha256,
+    is_v2_final_eligible,
     load_dataset_header,
     load_jsonl,
+    section_split_target_size,
     split_by_section,
     verify_finalized_manifest,
     write_jsonl,
 )
+from docspilot.eval.ledger import ItemLedgerState
 from docspilot.eval.review import _PROVISIONAL_NOTICE, _dataset_is_sealed
+from docspilot.eval.review_v2 import _converted_state
 
 MINIMUM_TOTAL = 200
 MINIMUM_VERIFIED_TOTAL = 60
 MINIMUM_VERIFIED_UNANSWERABLE = 40
+MINIMUM_V2_CLASS_D = 40
+MINIMUM_V2_VERIFIED_CLASS_D = 40
 DEFAULT_EXCLUSION_REASONS = {
     "9c3c8721ccc37b35b4dc": (
         "Previously reviewed reference-answer claims are not supported by the saved evidence; "
@@ -112,6 +119,73 @@ class PromotionPlan:
         }
 
 
+@dataclass(frozen=True)
+class V2PromotionPlan:
+    """Read-only schema-v2 eligibility and section-split plan."""
+
+    source_dir: Path
+    output_dir: Path
+    dataset_version: str
+    seed: int
+    source_hashes: dict[str, str]
+    source_fingerprint: str
+    ledger_head_hash: str | None
+    ledger_event_count: int
+    answerability_policy_version: str
+    tuning_items: tuple[DatasetItemV2, ...]
+    test_items: tuple[DatasetItemV2, ...]
+    exclusions: tuple[dict[str, str], ...]
+    counts_before: dict[str, Any]
+    counts_after: dict[str, Any]
+    split_report: dict[str, Any]
+    exposure_report: dict[str, Any]
+    threshold_failures: tuple[str, ...]
+
+    @property
+    def schema_version(self) -> str:
+        """Return the input record schema represented by this plan."""
+        return "2.0"
+
+    @property
+    def eligible(self) -> bool:
+        """Whether all numeric and reachable-target planning gates pass."""
+        return not self.threshold_failures
+
+    @property
+    def split_counts(self) -> dict[str, int | float]:
+        """Return deterministic planned split sizes and the realized test fraction."""
+        total = len(self.tuning_items) + len(self.test_items)
+        return {
+            "tuning": len(self.tuning_items),
+            "test": len(self.test_items),
+            "test_fraction": len(self.test_items) / total if total else 0.0,
+        }
+
+    def summary(self) -> dict[str, Any]:
+        """Return item-text-free details for a schema-v2 dry run."""
+        return {
+            "source_directory": self.source_dir.name,
+            "output_directory": str(self.output_dir),
+            "dataset_version": self.dataset_version,
+            "seed": self.seed,
+            "schema_version": "2.0",
+            "eligible": self.eligible,
+            "threshold_failures": list(self.threshold_failures),
+            "counts_before_exclusions": self.counts_before,
+            "counts_after_exclusions": self.counts_after,
+            "split": self.split_counts,
+            "split_target_and_adequacy": self.split_report,
+            "test_exposure": self.exposure_report,
+            "test_split_provenance": self.exposure_report["test_split_provenance"],
+            "exclusions": list(self.exclusions),
+            "source_fingerprint": self.source_fingerprint,
+            "ledger_head_hash": self.ledger_head_hash,
+            "ledger_event_count": self.ledger_event_count,
+            "answerability_policy_version": self.answerability_policy_version,
+            "publication": "disabled until manifest-v2 and strict finalized loading are ready",
+        }
+
+
 def plan_promotion(
     *,
     source_dir: Path,
@@ -119,7 +193,7 @@ def plan_promotion(
     dataset_version: str,
     seed: int = 42,
     exclude_ids: tuple[str, ...] = (),
-) -> PromotionPlan:
+) -> PromotionPlan | V2PromotionPlan:
     """Validate a provisional dataset and compute a split without writing files."""
     source = source_dir.resolve()
     destination = output_dir.resolve()
@@ -133,7 +207,14 @@ def plan_promotion(
     if (source / "header.json").is_file():
         header = load_dataset_header(source / "header.json")
         if isinstance(header, DatasetHeaderV2):
-            raise ValueError("Schema-v2 promotion is disabled until Phase 2B")
+            return _plan_v2_promotion(
+                source=source,
+                destination=destination,
+                dataset_version=dataset_version,
+                seed=seed,
+                exclude_ids=exclude_ids,
+                header=header,
+            )
     if _dataset_is_sealed(source):
         raise ValueError("Promotion source is final, sealed, or not a valid provisional dataset")
 
@@ -266,6 +347,164 @@ def plan_promotion(
     )
 
 
+def _plan_v2_promotion(
+    *,
+    source: Path,
+    destination: Path,
+    dataset_version: str,
+    seed: int,
+    exclude_ids: tuple[str, ...],
+    header: DatasetHeaderV2,
+) -> V2PromotionPlan:
+    """Plan v2 promotion solely from validated converted artifacts and ledger replay."""
+    source_hashes = _hash_source_tree(source)
+    _, source_items, state = _converted_state(source)
+    if _hash_source_tree(source) != source_hashes:
+        raise ValueError("V2 promotion source changed during planning; retry from a stable copy")
+    for item in source_items:
+        source_name = state.items[item.id].source_ref.source_file_name
+        if source_name not in {"tuning.jsonl", "test.jsonl"} or (source_name == "test.jsonl") != (
+            item.split == "test"
+        ):
+            raise ValueError(f"Converted exposure provenance is inconsistent for item {item.id}")
+    if state.temporary_artifacts:
+        raise ValueError(
+            "V2 promotion planning refuses interrupted ledger publication artifacts: "
+            + ", ".join(path.name for path in state.temporary_artifacts)
+        )
+    if any(
+        (entry.status == "verified") != entry.effective_verified for entry in state.items.values()
+    ):
+        raise ValueError("Ledger replay returned inconsistent effective verification state")
+
+    explicit_exclusions = set(exclude_ids)
+    unknown_ids = explicit_exclusions - set(state.items)
+    if unknown_ids:
+        raise ValueError(f"Unknown exclusion item IDs: {', '.join(sorted(unknown_ids))}")
+    present_mandatory_exclusions = set(DEFAULT_EXCLUSION_REASONS) & set(state.items)
+    requested_ids = present_mandatory_exclusions | explicit_exclusions
+    exclusions = tuple(
+        {
+            "id": item_id,
+            "reason": DEFAULT_EXCLUSION_REASONS.get(
+                item_id,
+                "Explicitly excluded by the operator with --exclude-id."
+                if item_id in explicit_exclusions
+                else "Mandatory candidate is absent from the source and contributes no count.",
+            ),
+        }
+        for item_id in sorted(set(DEFAULT_EXCLUSION_REASONS) | explicit_exclusions)
+    )
+
+    eligible_states = [
+        entry
+        for item_id, entry in state.items.items()
+        if item_id not in requested_ids
+        and entry.status in {"resolved", "verified"}
+        and is_v2_final_eligible(entry.snapshot)
+    ]
+    all_eligible_states = [
+        entry
+        for entry in state.items.values()
+        if entry.status in {"resolved", "verified"} and is_v2_final_eligible(entry.snapshot)
+    ]
+    counts_before = _v2_promotion_counts(all_eligible_states)
+    counts_after = _v2_promotion_counts(eligible_states)
+    eligible_items = [entry.snapshot for entry in eligible_states]
+    split_items = split_by_section(
+        eligible_items,
+        seed=seed,
+        test_fraction=header.test_fraction,
+        test_group_eligible=lambda group: all(
+            state.items[item.id].effective_verified for item in group
+        ),
+    )
+    tuning_items = tuple(item for item in split_items if item.split == "tuning")
+    test_items = tuple(item for item in split_items if item.split == "test")
+    failures = _v2_threshold_failures(eligible_states)
+    target_size = section_split_target_size(eligible_items, test_fraction=header.test_fraction)
+    test_size = len(test_items)
+    if not tuning_items:
+        failures.append("section-safe split produced an empty tuning split")
+    if not test_items:
+        failures.append("section-safe split produced an empty test split")
+    if test_size < target_size:
+        failures.append(
+            "verified-only section groups cannot reach the split target: "
+            f"planned {test_size} test items, target is {target_size}"
+        )
+
+    original_items = {item.id: item for item in source_items}
+    exposed_ids = {item.id for item in source_items if item.split == "test"}
+    exposed_sections = {
+        (evidence.source, evidence.url, tuple(evidence.heading_path))
+        for item_id in exposed_ids
+        for evidence in original_items[item_id].gold_evidence
+    }
+    direct_test_ids = {item.id for item in test_items} & exposed_ids
+    section_overlap_test_ids = {
+        item.id
+        for item in test_items
+        if any(
+            (evidence.source, evidence.url, tuple(evidence.heading_path)) in exposed_sections
+            for evidence in item.gold_evidence
+        )
+    }
+    section_overlap_risk_ids = section_overlap_test_ids - exposed_ids
+    unknown_exposure_ids = {item.id for item in test_items} - exposed_ids
+    exposure_report = {
+        "test_split_provenance": "exposed_validation",
+        "planned_test_total": len(test_items),
+        "directly_exposed_test_items": len(direct_test_ids),
+        "section_overlap_test_items": len(section_overlap_test_ids),
+        "section_overlap_risk_items_not_directly_exposed": len(section_overlap_risk_ids),
+        "unknown_exposure_status_items": len(unknown_exposure_ids),
+        "direct_or_section_overlap_risk_items": len(direct_test_ids | section_overlap_risk_ids),
+    }
+    split_report = {
+        "target_fraction": header.test_fraction,
+        "target_size": target_size,
+        "planned_size": test_size,
+        "size_deviation": test_size - target_size,
+        "achieved_fraction": (test_size / len(eligible_items) if eligible_items else 0.0),
+        "fraction_deviation": (
+            (test_size / len(eligible_items) - header.test_fraction) if eligible_items else 0.0
+        ),
+        "permitted_tolerance": None,
+        "minimum_test_size": None,
+        "adequacy_status": (
+            "target_unreachable"
+            if test_size < target_size
+            else "target_reached_tolerance_unspecified"
+        ),
+        "planned_class_d": sum(item.answerability_class == "D" for item in test_items),
+        "planned_effectively_verified_class_d": sum(
+            item.answerability_class == "D" and state.items[item.id].effective_verified
+            for item in test_items
+        ),
+    }
+    source_fingerprint = hashlib.sha256(canonical_json_bytes(source_hashes)).hexdigest()
+    return V2PromotionPlan(
+        source_dir=source,
+        output_dir=destination,
+        dataset_version=dataset_version,
+        seed=seed,
+        source_hashes=source_hashes,
+        source_fingerprint=source_fingerprint,
+        ledger_head_hash=state.head_hash,
+        ledger_event_count=len(state.events),
+        answerability_policy_version=header.answerability_policy_version,
+        tuning_items=tuning_items,
+        test_items=test_items,
+        exclusions=exclusions,
+        counts_before=counts_before,
+        counts_after=counts_after,
+        split_report=split_report,
+        exposure_report=exposure_report,
+        threshold_failures=tuple(failures),
+    )
+
+
 def promote_dataset(
     *,
     source_dir: Path,
@@ -274,7 +513,7 @@ def promote_dataset(
     seed: int = 42,
     exclude_ids: tuple[str, ...] = (),
     apply: bool = False,
-) -> PromotionPlan:
+) -> PromotionPlan | V2PromotionPlan:
     """Plan by default; atomically publish only when the explicit apply flag is set."""
     plan = plan_promotion(
         source_dir=source_dir,
@@ -285,6 +524,11 @@ def promote_dataset(
     )
     if not apply:
         return plan
+    if isinstance(plan, V2PromotionPlan):
+        raise ValueError(
+            "Schema-v2 publication is disabled until manifest-v2 and strict finalized loading "
+            "are implemented and validated"
+        )
     if not plan.eligible:
         raise ValueError("Promotion thresholds failed: " + "; ".join(plan.threshold_failures))
     _publish_plan(plan)
@@ -475,6 +719,61 @@ def _threshold_failures(items: list[DatasetItem]) -> list[str]:
             f"{verified_unanswerable} is below minimum {MINIMUM_VERIFIED_UNANSWERABLE}"
         )
     return failures
+
+
+def _v2_promotion_counts(entries: list[ItemLedgerState]) -> dict[str, Any]:
+    """Count only ledger-resolved final-eligible v2 states."""
+    return {
+        "eligible_total": len(entries),
+        "effectively_verified": sum(entry.effective_verified for entry in entries),
+        "class_d": sum(entry.snapshot.answerability_class == "D" for entry in entries),
+        "effectively_verified_class_d": sum(
+            entry.effective_verified and entry.snapshot.answerability_class == "D"
+            for entry in entries
+        ),
+        "by_source": dict(sorted(Counter(entry.snapshot.source for entry in entries).items())),
+        "by_category": dict(sorted(Counter(entry.snapshot.category for entry in entries).items())),
+        "by_class": dict(
+            sorted(Counter(entry.snapshot.answerability_class for entry in entries).items())
+        ),
+    }
+
+
+def _v2_threshold_failures(entries: list[ItemLedgerState]) -> list[str]:
+    """Apply the distinct v2 eligibility and ledger-verification minima."""
+    counts = _v2_promotion_counts(entries)
+    failures = []
+    if counts["eligible_total"] < MINIMUM_TOTAL:
+        failures.append(
+            f"eligible total {counts['eligible_total']} is below minimum {MINIMUM_TOTAL}"
+        )
+    if counts["effectively_verified"] < MINIMUM_VERIFIED_TOTAL:
+        failures.append(
+            "effectively verified total "
+            f"{counts['effectively_verified']} is below minimum {MINIMUM_VERIFIED_TOTAL}"
+        )
+    if counts["class_d"] < MINIMUM_V2_CLASS_D:
+        failures.append(
+            f"eligible Class D count {counts['class_d']} is below minimum {MINIMUM_V2_CLASS_D}"
+        )
+    if counts["effectively_verified_class_d"] < MINIMUM_V2_VERIFIED_CLASS_D:
+        failures.append(
+            "effectively verified Class D count "
+            f"{counts['effectively_verified_class_d']} is below minimum "
+            f"{MINIMUM_V2_VERIFIED_CLASS_D}"
+        )
+    return failures
+
+
+def _hash_source_tree(source: Path) -> dict[str, str]:
+    """Fingerprint every regular source file, including published ledger events."""
+    hashes: dict[str, str] = {}
+    for path in sorted(source.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"V2 promotion source contains a symbolic link: {path}")
+        if path.is_file():
+            hashes[path.relative_to(source).as_posix()] = file_sha256(path)
+    return hashes
 
 
 def _promotion_counts(items: list[DatasetItem]) -> dict[str, Any]:

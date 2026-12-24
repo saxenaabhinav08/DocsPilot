@@ -98,6 +98,16 @@ hard-unanswerable coverage, shortcut mitigation, difficulty, fact groups, requir
 acceptable alternatives, evidence-completeness annotations, and evidence-packet UI are deferred.
 No placeholder fields are added for those workstreams.
 
+Stage 3A adds read-only v2 promotion planning only. Eligibility and effective verification come
+from validated ledger replay after excluding the mandatory candidate. The planned test split uses
+the existing connected-section splitter and admits a group only when every current ledger revision
+is effectively verified. Plans report ledger head/count, answerability policy, direct membership in
+the old test cohort, section-overlap risk, and unknown exposure status. Previously exposed items
+are reported, not filtered. The existing 30% target has no documented tolerance or minimum test
+size; plans report target, achieved size, and deviation, and mark the plan blocked when eligible
+verified section groups cannot reach the target. No test-specific Class D quota is added. V2
+publication remains disabled until the v2 manifest and strict finalized loader are implemented.
+
 ## Consequences
 
 Full snapshots use more space than patch events, but make replay and inspection direct. The

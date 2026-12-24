@@ -23,7 +23,7 @@ from docspilot.eval.dataset import (
 )
 from docspilot.eval.ledger import replay
 from docspilot.eval.prepare import _rename_prepared_directory
-from docspilot.eval.promotion import plan_promotion
+from docspilot.eval.promotion import V2PromotionPlan, plan_promotion, promote_dataset
 from docspilot.eval.review import review_tuning_only
 
 
@@ -196,12 +196,22 @@ def test_converted_provisional_stays_refused_by_v1_review_and_promotion(tmp_path
         )
         == 0
     )
-    with pytest.raises(ValueError, match="Schema-v2 promotion is disabled"):
-        plan_promotion(
+    output = tmp_path / "m4a-final-fixture"
+    plan = plan_promotion(
+        source_dir=converted,
+        output_dir=output,
+        dataset_version=output.name,
+    )
+    assert isinstance(plan, V2PromotionPlan)
+    assert plan.summary()["schema_version"] == "2.0"
+    with pytest.raises(ValueError, match="Schema-v2 publication is disabled"):
+        promote_dataset(
             source_dir=converted,
-            output_dir=tmp_path / "m4a-final-fixture",
-            dataset_version="m4a-final-fixture",
+            output_dir=output,
+            dataset_version=output.name,
+            apply=True,
         )
+    assert not output.exists()
 
 
 def test_destination_created_before_rename_is_not_overwritten(

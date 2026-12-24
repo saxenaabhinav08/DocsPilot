@@ -540,7 +540,7 @@ def test_v2_strict_loader_rejects_unresolved_records(tmp_path: Path) -> None:
 def test_promotion_refuses_v2_header_before_loading_v1_records(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Promotion is fail-closed for schema v2 until effective verification exists."""
+    """Manifest-bearing v2 sources are refused before record or seal processing."""
     from docspilot.eval import promotion
 
     monkeypatch.setattr(
@@ -575,7 +575,7 @@ def test_promotion_refuses_v2_header_before_loading_v1_records(
     )
     (source / "header.json").write_text(header.model_dump_json(), encoding="utf-8")
     (source / "manifest.json").write_text('{"notice":"provisional"}', encoding="utf-8")
-    with pytest.raises(ValueError, match="Phase 2B"):
+    with pytest.raises(PermissionError, match="manifest-bearing"):
         promotion.plan_promotion(
             source_dir=source,
             output_dir=tmp_path / "final" / "v2-final",

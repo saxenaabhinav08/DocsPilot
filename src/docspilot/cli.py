@@ -274,6 +274,11 @@ def main() -> None:
         print(json.dumps(plan.summary(), sort_keys=True, indent=2))
         if args.apply:
             print(f"Published finalized dataset: {plan.output_dir}")
+        elif getattr(plan, "schema_version", None) == "2.0":
+            print(
+                "Dry run only; schema-v2 publication remains disabled until manifest-v2 "
+                "and strict finalized loading are ready."
+            )
         elif plan.eligible:
             print("Dry run only; pass --apply to publish.")
         else:

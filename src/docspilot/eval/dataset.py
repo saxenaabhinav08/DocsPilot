@@ -896,7 +896,7 @@ def split_by_section(
     if not group_entries:
         return [item.model_copy(update={"split": "tuning"}) for item in items]
     rng.shuffle(group_entries)
-    target_total = max(1, round(len(items) * test_fraction), sum(targets.values()))
+    target_total = section_split_target_size(items, test_fraction=test_fraction)
     assigned: set[tuple[str, str, tuple[str, ...]]] = set()
     test_counts: Counter[tuple[str, str | None]] = Counter()
     test_total = 0
@@ -930,6 +930,25 @@ def split_by_section(
         split: Split = "test" if key in assigned else "tuning"
         result.extend(item.model_copy(update={"split": split}) for item in group)
     return result
+
+
+def section_split_target_size(items: Sequence[SplitRecord], *, test_fraction: float) -> int:
+    """Return the target count used by the deterministic section splitter.
+
+    The target is the larger of the rounded overall target and the sum of rounded
+    per-source/category targets. It is a target, not a permitted tolerance.
+    """
+    if not 0 < test_fraction < 1:
+        raise ValueError("test_fraction must be between zero and one")
+    if not items:
+        return 0
+    strata_counts: Counter[tuple[str, str | None]] = Counter(
+        (item.source, item.category) for item in items
+    )
+    stratum_target = sum(
+        max(1, round(count * test_fraction)) if count > 1 else 0 for count in strata_counts.values()
+    )
+    return max(1, round(len(items) * test_fraction), stratum_target)
 
 
 def stratified_review_order(items: Sequence[DatasetItem], *, seed: int = 42) -> list[DatasetItem]:

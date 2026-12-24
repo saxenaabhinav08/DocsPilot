@@ -79,10 +79,17 @@ The original v1 record is the provenance reference for any future v2 annotation.
 
 For v2 inventory, only class D (`evidence_based_abstention`) counts toward the SPEC's 40+
 unanswerable questions; class-C `partial_with_uncertainty` is reported separately. Current
-promotion still counts every `answerable=false` record, so Phase 2B must update promotion to use
-class D and resolve verification through its annotation ledger. Promotion thresholds are unchanged
-in this phase. V2 finalization, promotion, and review are disabled until that ledger and final
-provenance are implemented. The manifest schema and canonical seal are unchanged.
+v1 promotion still counts every `answerable=false` record. Schema-v2 planning counts class D
+separately and resolves effective verification through ledger replay. V2 publication and final
+loading remain disabled until manifest-v2 and strict finalized loading are implemented. The v1
+manifest schema and canonical seal remain unchanged.
+
+Schema-v2 promotion planning uses current validated ledger replay for effective verification and
+reports the ledger identity, policy version, section-safe split, Class D counts, and exposure from
+the previously exposed test cohort. Its 30% target follows the existing promotion splitter; no
+permitted tolerance or minimum test size is specified, so the planner reports the deviation without
+inventing a pass threshold. A planned v2 split is labeled `exposed_validation`, not a blind holdout.
+V2 publication remains disabled until manifest-v2 and strict finalized loading are ready.
 
 ### Phase 2B Stage 1 annotation ledger
 

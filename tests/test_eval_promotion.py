@@ -11,24 +11,219 @@ import pytest
 import yaml
 
 from docspilot.eval import promotion, review
+from docspilot.eval.convert_v2 import convert_v1_dataset
 from docspilot.eval.dataset import (
+    ANSWERABILITY_POLICY_VERSION,
     CandidatePayload,
     CorpusPin,
     DatasetHeader,
+    DatasetHeaderV2,
     DatasetItem,
+    DatasetItemV2,
     GeneratedWith,
     GoldEvidence,
     calculate_seal_hash,
     corpus_version,
     file_sha256,
+    load_dataset_header,
     load_split,
     make_item,
     verify_finalized_manifest,
     write_jsonl,
 )
+from docspilot.eval.ledger import (
+    ConvertedV1SourceRef,
+    ItemLedgerState,
+    LedgerConflictError,
+    append,
+    make_reinstatement_spec,
+    make_rejection_spec,
+    make_revision_spec,
+    make_verification_spec,
+    replay,
+)
 
 EXCLUDED_ID = "9c3c8721ccc37b35b4dc"
 FIXTURE_TIME = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def _converted_v2_promotion_fixture(tmp_path: Path) -> Path:
+    """Create a converted v2 source with one exposed and one overlapping section."""
+    source = tmp_path / "v1-source"
+    source.mkdir()
+    generated = GeneratedWith(provider="fixture", model="fixture", prompt_hash="f" * 64)
+    version = "fixture-corpus-v1"
+    items: list[DatasetItem] = []
+    for index, (item_id, split, section) in enumerate(
+        (
+            (EXCLUDED_ID, "tuning", "excluded-section"),
+            ("fixture-tuning-overlap", "tuning", "shared-section"),
+            ("fixture-exposed-test", "test", "shared-section"),
+            ("fixture-unverified", "tuning", "unverified-section"),
+            ("fixture-extra-one", "tuning", "extra-section-one"),
+            ("fixture-extra-two", "tuning", "extra-section-two"),
+        )
+    ):
+        item = make_item(
+            CandidatePayload(
+                question=f"How does fixture section {section} work?",
+                gold_evidence=[
+                    GoldEvidence(
+                        source="fastapi",
+                        url=f"https://docs.example/{section}",
+                        heading_path=[section],
+                        quote=f"Evidence for {section}.",
+                    )
+                ],
+                reference_answer=f"Fixture answer {index}.",
+            ),
+            source="fastapi",
+            category="factual_lookup",
+            answerable=True,
+            generated_with=generated,
+            corpus_version_value=version,
+        ).model_copy(update={"id": item_id, "split": split})
+        items.append(item)
+    write_jsonl(source / "tuning.jsonl", [item for item in items if item.split == "tuning"])
+    write_jsonl(source / "test.jsonl", [item for item in items if item.split == "test"])
+    (source / "review_decisions.jsonl").write_bytes(b"")
+    (source / "corpus-pins.yaml").write_text("sources: {}\n", encoding="utf-8")
+    pin = CorpusPin(
+        repo="https://example.invalid/docs.git",
+        docs_path="docs",
+        base_url="https://docs.example",
+        version="fixture",
+        license="MIT",
+        commit="f" * 40,
+    )
+    header = DatasetHeader(
+        schema_version="1.0",
+        dataset_version="fixture-v1",
+        corpus_version=version,
+        seed=17,
+        test_fraction=0.3,
+        corpora={"fastapi": pin},
+        files={
+            "tuning.jsonl": file_sha256(source / "tuning.jsonl"),
+            "test.jsonl": file_sha256(source / "test.jsonl"),
+        },
+    )
+    (source / "header.json").write_text(header.model_dump_json() + "\n", encoding="utf-8")
+    return convert_v1_dataset(
+        source_dir=source,
+        output_dir=tmp_path / "converted-v2",
+        timestamp=FIXTURE_TIME,
+    )
+
+
+def _v2_annotate(
+    dataset_dir: Path,
+    item_id: str,
+    *,
+    answerability_class: str = "A",
+    answerable: bool | None = True,
+    expected_behavior: str | None = "direct_grounded_answer",
+    category: str = "factual_lookup",
+    reference_answer: str | None = None,
+) -> None:
+    """Append one explicit synthetic annotation revision to a converted fixture."""
+    ledger_dir = dataset_dir / "ledger"
+    state = replay(ledger_dir)
+    current = state.items[item_id].snapshot
+    snapshot = current.model_copy(
+        update={
+            "category": category,
+            "answerability_class": answerability_class,
+            "expected_behavior": expected_behavior,
+            "answerable": answerable,
+            "legacy_answerable": None,
+            "reference_answer": (
+                "" if answerable is False else (reference_answer or current.reference_answer)
+            ),
+            "verified": False,
+            "verified_by": None,
+            "verified_at": None,
+        }
+    )
+    append(
+        ledger_dir,
+        make_revision_spec(
+            snapshot,
+            answerability_policy_version=ANSWERABILITY_POLICY_VERSION,
+            source_ref=None,
+            actor="fixture-human",
+            state=state,
+        ),
+        clock=lambda: FIXTURE_TIME,
+    )
+
+
+def _v2_verify(dataset_dir: Path, item_id: str) -> None:
+    """Append one explicit synthetic verification event."""
+    ledger_dir = dataset_dir / "ledger"
+    state = replay(ledger_dir)
+    append(
+        ledger_dir,
+        make_verification_spec(state, item_id=item_id, actor="fixture-human"),
+        clock=lambda: FIXTURE_TIME,
+    )
+
+
+def _v2_item_state(index: int, *, class_d: bool, verified: bool) -> ItemLedgerState:
+    """Build one typed effective ledger item for isolated threshold tests."""
+    item_id = f"threshold-{index:04d}"
+    answerability_class = "D" if class_d else "A"
+    item = DatasetItemV2.model_validate(
+        {
+            "id": item_id,
+            "question": f"How does fixture item {index} work?",
+            "category": "factual_lookup",
+            "answerability_class": answerability_class,
+            "expected_behavior": (
+                "evidence_based_abstention" if class_d else "direct_grounded_answer"
+            ),
+            "answerable": not class_d,
+            "source": "fastapi",
+            "gold_evidence": [
+                {
+                    "source": "fastapi",
+                    "url": f"https://docs.example/{index}",
+                    "heading_path": [f"Section {index}"],
+                    "quote": f"Evidence {index}.",
+                }
+            ],
+            "reference_answer": "" if class_d else f"Answer {index}.",
+            "split": "tuning",
+            "verified": False,
+            "verified_by": None,
+            "verified_at": None,
+            "generated_with": {
+                "provider": "fixture",
+                "model": "fixture",
+                "prompt_hash": "a" * 64,
+            },
+            "corpus_version": "fixture-corpus-v1",
+        }
+    )
+    source_ref = ConvertedV1SourceRef(
+        origin="converted_v1",
+        source_dataset_id="threshold-source",
+        source_item_id=item_id,
+        source_file_name="tuning.jsonl",
+        v1_record_fingerprint="1" * 64,
+        source_file_sha256="2" * 64,
+        source_line_sha256="3" * 64,
+        decision_log_sha256="4" * 64,
+    )
+    return ItemLedgerState(
+        status="verified" if verified else "resolved",
+        snapshot=item,
+        answerability_policy_version=ANSWERABILITY_POLICY_VERSION,
+        source_ref=source_ref,
+        revision_hash=f"{index + 1:064x}",
+        revision_event_hash=f"{index + 2:064x}",
+        effective_verified=verified,
+    )
 
 
 def _fixture_items(
@@ -209,7 +404,9 @@ def _source_hashes(source: Path) -> dict[str, str]:
     return {path.name: file_sha256(path) for path in sorted(source.iterdir()) if path.is_file()}
 
 
-def _plan(source: Path, output: Path, **kwargs: Any) -> promotion.PromotionPlan:
+def _plan(
+    source: Path, output: Path, **kwargs: Any
+) -> promotion.PromotionPlan | promotion.V2PromotionPlan:
     """Use a stable fixture version and seed unless the test overrides them."""
     return promotion.plan_promotion(
         source_dir=source,
@@ -218,6 +415,53 @@ def _plan(source: Path, output: Path, **kwargs: Any) -> promotion.PromotionPlan:
         seed=kwargs.get("seed", 17),
         exclude_ids=kwargs.get("exclude_ids", ()),
     )
+
+
+def _source_tree_bytes(source: Path) -> dict[str, bytes]:
+    """Snapshot every synthetic source and ledger file byte-for-byte."""
+    return {
+        path.relative_to(source).as_posix(): path.read_bytes()
+        for path in sorted(source.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _ready_small_v2_fixture(tmp_path: Path) -> Path:
+    """Annotate a tiny converted fixture, retaining its source exposure split."""
+    source = _converted_v2_promotion_fixture(tmp_path)
+    _v2_annotate(source, EXCLUDED_ID)
+    _v2_annotate(source, "fixture-tuning-overlap")
+    _v2_annotate(
+        source,
+        "fixture-exposed-test",
+        answerability_class="D",
+        answerable=False,
+        expected_behavior="evidence_based_abstention",
+    )
+    _v2_annotate(
+        source,
+        "fixture-unverified",
+        answerability_class="E",
+        expected_behavior="clarification",
+        category="ambiguous",
+    )
+    for item_id in (EXCLUDED_ID, "fixture-tuning-overlap", "fixture-exposed-test"):
+        _v2_verify(source, item_id)
+    return source
+
+
+def _threshold_entries(
+    *, total: int, verified: int, class_d: int, verified_class_d: int
+) -> list[ItemLedgerState]:
+    """Build final-eligible ledger states with independently controlled counts."""
+    entries: list[ItemLedgerState] = []
+    for index in range(total):
+        is_d = index < class_d
+        is_verified = index < verified_class_d or (
+            class_d <= index < class_d + verified - verified_class_d
+        )
+        entries.append(_v2_item_state(index, class_d=is_d, verified=is_verified))
+    return entries
 
 
 def test_dry_run_is_read_only_and_reports_counts(tmp_path: Path) -> None:
@@ -282,6 +526,375 @@ def test_insufficient_total_verified_minimum_is_reported(tmp_path: Path) -> None
     )
     plan = _plan(source, tmp_path / "final" / "m4a-reviewed-1")
     assert any("verified total" in failure for failure in plan.threshold_failures)
+
+
+@pytest.mark.parametrize(
+    ("total", "verified", "class_d", "verified_class_d", "expected_failures"),
+    [
+        (199, 60, 40, 40, {"eligible total"}),
+        (200, 60, 40, 40, set()),
+        (200, 59, 40, 40, {"effectively verified total"}),
+        (200, 60, 40, 40, set()),
+        (200, 60, 39, 39, {"eligible Class D count", "effectively verified Class D count"}),
+        (200, 60, 40, 40, set()),
+        (200, 60, 40, 39, {"effectively verified Class D count"}),
+        (200, 60, 40, 40, set()),
+    ],
+)
+def test_v2_threshold_boundaries_are_independent(
+    total: int,
+    verified: int,
+    class_d: int,
+    verified_class_d: int,
+    expected_failures: set[str],
+) -> None:
+    """Each v2 numeric boundary is checked with all independent gates satisfied."""
+    entries = _threshold_entries(
+        total=total,
+        verified=verified,
+        class_d=class_d,
+        verified_class_d=verified_class_d,
+    )
+    failures = promotion._v2_threshold_failures(entries)
+    actual_failures = {
+        expected
+        for expected in {
+            "eligible total",
+            "effectively verified total",
+            "eligible Class D count",
+            "effectively verified Class D count",
+        }
+        if any(failure.startswith(expected) for failure in failures)
+    }
+    assert actual_failures == expected_failures
+
+
+def test_v2_class_c_partial_does_not_count_toward_class_d_minimum() -> None:
+    """A C-partial answer remains eligible but never enters the class-D quota."""
+    entries = _threshold_entries(total=2, verified=1, class_d=1, verified_class_d=1)
+    partial = entries[1]
+    entries[1] = ItemLedgerState(
+        status=partial.status,
+        snapshot=partial.snapshot.model_copy(
+            update={
+                "answerability_class": "C",
+                "expected_behavior": "partial_with_uncertainty",
+                "answerable": False,
+            }
+        ),
+        answerability_policy_version=partial.answerability_policy_version,
+        source_ref=partial.source_ref,
+        revision_hash=partial.revision_hash,
+        revision_event_hash=partial.revision_event_hash,
+        effective_verified=partial.effective_verified,
+    )
+    counts = promotion._v2_promotion_counts(entries)
+    assert counts["eligible_total"] == 2
+    assert counts["class_d"] == 1
+    assert counts["effectively_verified_class_d"] == 1
+
+
+def test_v2_plan_reports_exposure_and_replay_identity_without_writes(tmp_path: Path) -> None:
+    """Planning reports exposure and replay identity while preserving all source bytes."""
+    source = _ready_small_v2_fixture(tmp_path)
+    output = tmp_path / "new-final" / "fixture-v2-final"
+    before = _source_tree_bytes(source)
+    state = replay(source / "ledger")
+
+    plan = _plan(source, output)
+
+    assert isinstance(plan, promotion.V2PromotionPlan)
+    assert plan.ledger_head_hash == state.head_hash
+    assert plan.ledger_event_count == len(state.events)
+    assert plan.answerability_policy_version == ANSWERABILITY_POLICY_VERSION
+    assert plan.counts_before["eligible_total"] == 4
+    assert plan.counts_after["eligible_total"] == 3
+    assert plan.counts_after["class_d"] == 1
+    assert plan.counts_after["effectively_verified_class_d"] == 1
+    assert plan.counts_after["by_class"]["E"] == 1
+    assert plan.split_report["target_size"] == 1
+    assert plan.split_report["planned_size"] == 2
+    assert plan.split_report["size_deviation"] == 1
+    assert plan.split_report["permitted_tolerance"] is None
+    assert plan.split_report["minimum_test_size"] is None
+    assert plan.split_report["adequacy_status"] == "target_reached_tolerance_unspecified"
+    assert plan.split_report["planned_class_d"] == 1
+    assert plan.split_report["planned_effectively_verified_class_d"] == 1
+    assert plan.exposure_report == {
+        "test_split_provenance": "exposed_validation",
+        "planned_test_total": 2,
+        "directly_exposed_test_items": 1,
+        "section_overlap_test_items": 2,
+        "section_overlap_risk_items_not_directly_exposed": 1,
+        "unknown_exposure_status_items": 1,
+        "direct_or_section_overlap_risk_items": 2,
+    }
+    assert {item.id for item in plan.test_items} == {
+        "fixture-tuning-overlap",
+        "fixture-exposed-test",
+    }
+    assert all(
+        replay(source / "ledger").items[item.id].effective_verified for item in plan.test_items
+    )
+    assert not output.exists()
+    assert not output.parent.exists()
+    assert _source_tree_bytes(source) == before
+
+    repeated = _plan(source, output)
+    assert isinstance(repeated, promotion.V2PromotionPlan)
+    assert [item.id for item in repeated.test_items] == [item.id for item in plan.test_items]
+    assert _source_tree_bytes(source) == before
+
+    with pytest.raises(ValueError, match="Schema-v2 publication is disabled"):
+        promotion.promote_dataset(
+            source_dir=source,
+            output_dir=output,
+            dataset_version=output.name,
+            apply=True,
+        )
+    assert not output.exists()
+    assert not output.parent.exists()
+    assert _source_tree_bytes(source) == before
+
+
+def test_v2_promotion_cli_is_dry_run_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The CLI displays the v2 plan but refuses --apply without creating output."""
+    from docspilot import cli
+
+    source = _ready_small_v2_fixture(tmp_path)
+    output = tmp_path / "cli-final" / "fixture-v2-final"
+    argv = [
+        "docspilot",
+        "eval-promote",
+        "--source-dir",
+        str(source),
+        "--output-dir",
+        str(output),
+        "--dataset-version",
+        output.name,
+    ]
+    monkeypatch.setattr("sys.argv", argv)
+    cli.main()
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out[: captured.out.index("\nDry run only")])
+    assert summary["schema_version"] == "2.0"
+    assert "publication" in summary
+    assert "schema-v2 publication remains disabled" in captured.out
+    assert not output.exists() and not output.parent.exists()
+
+    monkeypatch.setattr("sys.argv", [*argv, "--apply"])
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 2
+    assert "Schema-v2 publication is disabled" in capsys.readouterr().err
+    assert not output.exists() and not output.parent.exists()
+
+
+def test_v2_plan_ledger_identity_changes_after_a_valid_event(tmp_path: Path) -> None:
+    """A later validated ledger event changes the dry-run head and event count."""
+    source = _ready_small_v2_fixture(tmp_path)
+    output = tmp_path / "final" / "fixture-v2-final"
+    first = _plan(source, output)
+    assert isinstance(first, promotion.V2PromotionPlan)
+    before_second_plan = _source_tree_bytes(source)
+    _v2_verify(source, "fixture-unverified")
+    after_event = _source_tree_bytes(source)
+
+    second = _plan(source, output)
+
+    assert isinstance(second, promotion.V2PromotionPlan)
+    assert second.ledger_event_count == first.ledger_event_count + 1
+    assert second.ledger_head_hash != first.ledger_head_hash
+    assert _source_tree_bytes(source) == after_event
+    assert before_second_plan != after_event
+    assert not output.exists()
+    assert not output.parent.exists()
+
+
+def test_v2_plan_uses_replay_after_edit_rejection_and_reinstatement(tmp_path: Path) -> None:
+    """Revision, rejection, and reinstatement transitions cannot inherit verification."""
+    source = _ready_small_v2_fixture(tmp_path)
+    _v2_annotate(
+        source,
+        "fixture-unverified",
+        answerability_class="A",
+        reference_answer="A original answer.",
+    )
+    _v2_verify(source, "fixture-unverified")
+    _v2_annotate(
+        source,
+        "fixture-unverified",
+        answerability_class="B",
+        expected_behavior="grounded_negative",
+        answerable=True,
+        reference_answer="B grounded negative answer.",
+    )
+    state = replay(source / "ledger")
+    assert not state.items["fixture-unverified"].effective_verified
+
+    restored = state.items["fixture-unverified"].snapshot.model_copy(
+        update={
+            "answerability_class": "A",
+            "expected_behavior": "direct_grounded_answer",
+            "answerable": True,
+            "reference_answer": "A original answer.",
+        }
+    )
+    append(
+        source / "ledger",
+        make_revision_spec(
+            restored,
+            answerability_policy_version=ANSWERABILITY_POLICY_VERSION,
+            source_ref=None,
+            actor="fixture-human",
+            state=state,
+        ),
+        clock=lambda: FIXTURE_TIME,
+    )
+    state = replay(source / "ledger")
+    assert not state.items["fixture-unverified"].effective_verified
+    append(
+        source / "ledger",
+        make_rejection_spec(state, item_id="fixture-unverified", actor="fixture-human"),
+        clock=lambda: FIXTURE_TIME,
+    )
+    state = replay(source / "ledger")
+    assert state.items["fixture-unverified"].status == "rejected"
+    rejected_plan = _plan(source, tmp_path / "rejected-final" / "fixture-v2-final")
+    assert isinstance(rejected_plan, promotion.V2PromotionPlan)
+    assert rejected_plan.counts_after["eligible_total"] == 2
+    append(
+        source / "ledger",
+        make_reinstatement_spec(state, item_id="fixture-unverified", actor="fixture-human"),
+        clock=lambda: FIXTURE_TIME,
+    )
+    state = replay(source / "ledger")
+    assert state.items["fixture-unverified"].status == "resolved"
+    assert not state.items["fixture-unverified"].effective_verified
+
+    plan = _plan(source, tmp_path / "final" / "fixture-v2-final")
+    assert isinstance(plan, promotion.V2PromotionPlan)
+    assert plan.counts_after["eligible_total"] == 3
+    assert plan.counts_after["effectively_verified"] == 2
+
+
+def test_v2_plan_excludes_class_f_from_eligibility(tmp_path: Path) -> None:
+    """Class F remains represented in provenance but contributes no eligible count."""
+    source = _converted_v2_promotion_fixture(tmp_path)
+    _v2_annotate(source, EXCLUDED_ID)
+    _v2_annotate(source, "fixture-tuning-overlap")
+    _v2_annotate(source, "fixture-exposed-test")
+    _v2_annotate(
+        source,
+        "fixture-unverified",
+        answerability_class="F",
+        answerable=None,
+        expected_behavior=None,
+        reference_answer="",
+    )
+    _v2_verify(source, EXCLUDED_ID)
+    _v2_verify(source, "fixture-tuning-overlap")
+    _v2_verify(source, "fixture-exposed-test")
+
+    plan = _plan(source, tmp_path / "final" / "fixture-v2-final")
+
+    assert isinstance(plan, promotion.V2PromotionPlan)
+    assert plan.counts_before["eligible_total"] == 3
+    assert plan.counts_after["eligible_total"] == 2
+    assert all(item.id != "fixture-unverified" for item in [*plan.tuning_items, *plan.test_items])
+
+
+def test_v2_plan_blocks_when_verified_section_groups_cannot_reach_target(
+    tmp_path: Path,
+) -> None:
+    """The planner reports a blocker instead of silently accepting a tiny test split."""
+    source = _converted_v2_promotion_fixture(tmp_path)
+    _v2_annotate(source, EXCLUDED_ID)
+    _v2_annotate(source, "fixture-tuning-overlap")
+    _v2_annotate(
+        source,
+        "fixture-exposed-test",
+        answerability_class="D",
+        answerable=False,
+        expected_behavior="evidence_based_abstention",
+    )
+    _v2_annotate(source, "fixture-unverified")
+    _v2_annotate(source, "fixture-extra-one")
+    _v2_annotate(source, "fixture-extra-two")
+    _v2_verify(source, "fixture-unverified")
+
+    plan = _plan(source, tmp_path / "final" / "fixture-v2-final")
+
+    assert isinstance(plan, promotion.V2PromotionPlan)
+    assert [item.id for item in plan.test_items] == ["fixture-unverified"]
+    assert plan.split_report["target_size"] == 2
+    assert plan.split_report["planned_size"] == 1
+    assert plan.split_report["adequacy_status"] == "target_unreachable"
+    assert any("verified-only section groups cannot reach" in x for x in plan.threshold_failures)
+
+
+def test_v2_plan_rejects_stale_verification_and_forged_file_flag(tmp_path: Path) -> None:
+    """A stale event or a stored verified flag cannot manufacture effective state."""
+    source = _ready_small_v2_fixture(tmp_path)
+    state = replay(source / "ledger")
+    stale = make_verification_spec(state, item_id="fixture-unverified", actor="fixture-human")
+    _v2_annotate(
+        source,
+        "fixture-unverified",
+        reference_answer="Changed before stale verification publication.",
+    )
+    with pytest.raises(LedgerConflictError, match="stale|sequence|previous"):
+        append(source / "ledger", stale, clock=lambda: FIXTURE_TIME)
+    plan = _plan(source, tmp_path / "final" / "fixture-v2-final")
+    assert isinstance(plan, promotion.V2PromotionPlan)
+    assert not replay(source / "ledger").items["fixture-unverified"].effective_verified
+
+    tuning_path = source / "tuning.jsonl"
+    rows = [json.loads(line) for line in tuning_path.read_text(encoding="utf-8").splitlines()]
+    forged = next(row for row in rows if row["id"] == "fixture-tuning-overlap")
+    forged.update(
+        {
+            "category": "factual_lookup",
+            "answerability_class": "A",
+            "expected_behavior": "direct_grounded_answer",
+            "answerable": True,
+            "legacy_answerable": None,
+            "verified": True,
+            "verified_by": "untrusted-stored-value",
+            "verified_at": FIXTURE_TIME.isoformat(),
+        }
+    )
+    tuning_path.write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows), encoding="utf-8"
+    )
+    header = load_dataset_header(source / "header.json")
+    assert isinstance(header, DatasetHeaderV2)
+    files = dict(header.files)
+    files["tuning.jsonl"] = file_sha256(tuning_path)
+    (source / "header.json").write_text(
+        header.model_copy(update={"files": files}).model_dump_json() + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="does not match its initial ledger revision"):
+        _plan(source, tmp_path / "forged-final" / "fixture-v2-final")
+
+
+def test_v2_plan_refuses_unresolved_and_malformed_ledger_without_output(tmp_path: Path) -> None:
+    """Unresolved data and malformed replay cannot pass planning or create outputs."""
+    source = _converted_v2_promotion_fixture(tmp_path)
+    output = tmp_path / "final" / "fixture-v2-final"
+    plan = _plan(source, output)
+    assert isinstance(plan, promotion.V2PromotionPlan)
+    assert plan.counts_after["eligible_total"] == 0
+    assert any("eligible total" in failure for failure in plan.threshold_failures)
+    assert not output.exists() and not output.parent.exists()
+
+    event_path = source / "ledger" / "events" / "00000001.json"
+    event_path.write_text("{bad-json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Malformed published event"):
+        _plan(source, output)
+    assert not output.exists() and not output.parent.exists()
 
 
 def test_unverified_items_and_unanswerables_never_enter_test(tmp_path: Path) -> None:
