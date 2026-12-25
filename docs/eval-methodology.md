@@ -160,3 +160,19 @@ implementation turn; the inventory below is regenerated from the JSONL files by
 | Answerable | 0 |
 | Unanswerable | 0 |
 <!-- GENERATED_DATASET_COUNTS_END -->
+
+## Schema-v2 finalized artifact contract (Stage 3C)
+
+The internal manifest-v2 contract binds final split bytes, replay-derived ledger state and revision
+occurrences, conversion and promotion source snapshots, corpus pins, the separately fingerprinted
+indexed document contents, candidate exclusions, threshold counts, and exposure partitions. Its
+canonical SHA-256 seal checks internal consistency; it does not authenticate who created or
+approved the artifact.
+
+Structural verification is self-contained and replays the copied ledger and provenance. Full
+evidence verification additionally requires the locally available pinned corpus and confirms that
+every supplied source/URL and quote resolves in the indexed document inventory. Empty evidence is
+allowed where the review schema does not require a quote, including Class D evidence-based
+abstention. Test provenance remains `exposed_validation`; unavailable pilot exposure records remain
+unknown. The internal staged writer is for synthetic fixtures only: public v2 `--apply` and
+finalized-loader dispatch remain disabled pending later stages.

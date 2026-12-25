@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from urllib.parse import quote
 
 import yaml
 
-from docspilot.eval.dataset import CorpusPassage, CorpusPin
+from docspilot.eval.dataset import CorpusPassage, CorpusPin, canonical_json_bytes
 from docspilot.ingest.loader import clean_text
 
 
@@ -34,6 +35,15 @@ class PinnedCorpus:
     corpus_version: str
     documents: dict[tuple[str, str], str]
     sections: tuple[SourceSection, ...]
+
+
+def indexed_corpus_content_fingerprint(corpus: PinnedCorpus) -> str:
+    """Fingerprint exact cleaned document contents used by the evaluation index."""
+    documents = {
+        f"{source}\0{url}": hashlib.sha256(text.encode("utf-8")).hexdigest()
+        for (source, url), text in sorted(corpus.documents.items())
+    }
+    return hashlib.sha256(canonical_json_bytes(documents)).hexdigest()
 
 
 def read_pins(path: Path) -> dict[str, CorpusPin]:

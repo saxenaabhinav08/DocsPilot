@@ -152,13 +152,13 @@ class V2PromotionPlan:
         return not self.threshold_failures
 
     @property
-    def split_counts(self) -> dict[str, int | float]:
+    def split_counts(self) -> dict[str, int | float | None]:
         """Return deterministic planned split sizes and the realized test fraction."""
         total = len(self.tuning_items) + len(self.test_items)
         return {
             "tuning": len(self.tuning_items),
             "test": len(self.test_items),
-            "test_fraction": len(self.test_items) / total if total else 0.0,
+            "test_fraction": len(self.test_items) / total if total else None,
         }
 
     def summary(self) -> dict[str, Any]:
@@ -422,13 +422,17 @@ def _plan_v2_promotion(
     tuning_items = tuple(item for item in split_items if item.split == "tuning")
     test_items = tuple(item for item in split_items if item.split == "test")
     failures = _v2_threshold_failures(eligible_states)
-    target_size = section_split_target_size(eligible_items, test_fraction=header.test_fraction)
+    target_size = (
+        section_split_target_size(eligible_items, test_fraction=header.test_fraction)
+        if eligible_items
+        else None
+    )
     test_size = len(test_items)
     if not tuning_items:
         failures.append("section-safe split produced an empty tuning split")
     if not test_items:
         failures.append("section-safe split produced an empty test split")
-    if test_size < target_size:
+    if target_size is not None and test_size < target_size:
         failures.append(
             "verified-only section groups cannot reach the split target: "
             f"planned {test_size} test items, target is {target_size}"
@@ -461,22 +465,31 @@ def _plan_v2_promotion(
         "unknown_exposure_status_items": len(unknown_exposure_ids),
         "direct_or_section_overlap_risk_items": len(direct_test_ids | section_overlap_risk_ids),
     }
+    split_adequacy = (
+        "not_assessable_empty_pool"
+        if not eligible_items
+        else (
+            "target_unreachable"
+            if target_size is not None and test_size < target_size
+            else "target_reached_tolerance_unspecified"
+        )
+    )
     split_report = {
         "target_fraction": header.test_fraction,
         "target_size": target_size,
+        "actual_size": test_size,
+        "actual_fraction": (test_size / len(eligible_items) if eligible_items else None),
+        "deviation": None if target_size is None else test_size - target_size,
         "planned_size": test_size,
-        "size_deviation": test_size - target_size,
-        "achieved_fraction": (test_size / len(eligible_items) if eligible_items else 0.0),
+        "size_deviation": None if target_size is None else test_size - target_size,
+        "achieved_fraction": (test_size / len(eligible_items) if eligible_items else None),
         "fraction_deviation": (
-            (test_size / len(eligible_items) - header.test_fraction) if eligible_items else 0.0
+            (test_size / len(eligible_items) - header.test_fraction) if eligible_items else None
         ),
         "permitted_tolerance": None,
         "minimum_test_size": None,
-        "adequacy_status": (
-            "target_unreachable"
-            if test_size < target_size
-            else "target_reached_tolerance_unspecified"
-        ),
+        "adequacy_status": split_adequacy,
+        "adequacy": split_adequacy,
         "planned_class_d": sum(item.answerability_class == "D" for item in test_items),
         "planned_effectively_verified_class_d": sum(
             item.answerability_class == "D" and state.items[item.id].effective_verified

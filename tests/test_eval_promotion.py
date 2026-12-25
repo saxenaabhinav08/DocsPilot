@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -10,8 +11,9 @@ from typing import Any
 import pytest
 import yaml
 
-from docspilot.eval import promotion, review
+from docspilot.eval import manifest_v2, promotion, review
 from docspilot.eval.convert_v2 import convert_v1_dataset
+from docspilot.eval.corpus import PinnedCorpus
 from docspilot.eval.dataset import (
     ANSWERABILITY_POLICY_VERSION,
     CandidatePayload,
@@ -41,6 +43,13 @@ from docspilot.eval.ledger import (
     make_revision_spec,
     make_verification_spec,
     replay,
+)
+from docspilot.eval.manifest_v2 import (
+    ManifestV2Error,
+    calculate_manifest_v2_seal,
+    canonical_fingerprint,
+    verify_staged_v2_output,
+    write_staged_v2_output,
 )
 
 EXCLUDED_ID = "9c3c8721ccc37b35b4dc"
@@ -167,6 +176,31 @@ def _v2_verify(dataset_dir: Path, item_id: str) -> None:
         make_verification_spec(state, item_id=item_id, actor="fixture-human"),
         clock=lambda: FIXTURE_TIME,
     )
+
+
+def _append_fixture_event_fast(ledger_dir: Path, state: Any, event_spec: Any) -> Any:
+    """Publish a fixture event while replaying the growing ledger only once in memory."""
+    from docspilot.eval import ledger as ledger_module
+
+    values = {
+        "ledger_schema_version": ledger_module.LEDGER_SCHEMA_VERSION,
+        "sequence": event_spec.sequence,
+        "prev_event_hash": event_spec.prev_event_hash,
+        "item_id": event_spec.item_id,
+        "prev_revision_hash": event_spec.prev_revision_hash,
+        "revision_hash": event_spec.revision_hash,
+        "revision_event_hash": event_spec.revision_event_hash,
+        "event_type": event_spec.event_type,
+        "payload": event_spec.payload,
+        "actor": event_spec.actor,
+        "timestamp_utc": FIXTURE_TIME.isoformat().replace("+00:00", "Z"),
+        "operation_id": ledger_module._operation_id(event_spec),
+    }
+    values["event_hash"] = ledger_module._sha256_canonical(values)
+    event = ledger_module.LedgerEvent.model_validate(values)
+    next_state = ledger_module._apply_event(state, event)
+    ledger_module._publish_event(ledger_dir, event)
+    return next_state
 
 
 def _v2_item_state(index: int, *, class_d: bool, verified: bool) -> ItemLedgerState:
@@ -1003,6 +1037,23 @@ def test_deterministic_split_and_finalized_bytes(tmp_path: Path) -> None:
     assert manifest["source_reviewers"] == ["Reviewer"]
 
 
+def test_v1_final_manifest_matches_head_golden_bytes(tmp_path: Path) -> None:
+    """Schema-v1 bytes retain the manifest hash captured from committed HEAD."""
+    source = _write_provisional(tmp_path / "source", _fixture_items())
+    output = tmp_path / "final" / "m4a-reviewed-1"
+    promotion.promote_dataset(
+        source_dir=source, output_dir=output, dataset_version=output.name, seed=17, apply=True
+    )
+    assert file_sha256(output / "manifest.json") == (
+        "8708bbe032c2f9f8fc257d7cf4fd3a7cf13ad0c58b3b5d318610a27b91f9f32f"
+    )
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert (
+        manifest["seal_hash"] == "6fa475be0774d50a4e63eb9ecb9dc9c5d27aa35a61e9f3d930e6b8bbaa64b929"
+    )
+    verify_finalized_manifest(output)
+
+
 def test_seal_and_manifest_metadata_are_verified(tmp_path: Path) -> None:
     """The deterministic seal detects metadata edits even if data files are unchanged."""
     source = _write_provisional(tmp_path / "source", _fixture_items())
@@ -1201,6 +1252,694 @@ def test_finalizer_preserves_manifestless_legacy_final_split(
             seed=42,
         )
     assert _source_hashes(destination) == before
+
+
+@pytest.fixture(scope="module")
+def _ready_manifest_v2_artifact(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path, PinnedCorpus, str]:
+    """Build one fully eligible, locally grounded sealed-artifact fixture."""
+    root = tmp_path_factory.mktemp("manifest-v2")
+    original = _write_provisional(
+        root, _fixture_items(total=201, verified_unanswerable=0, unverified_answerable=0)
+    )
+    converted = convert_v1_dataset(
+        source_dir=original,
+        output_dir=root / "converted-v2",
+        timestamp=FIXTURE_TIME,
+    )
+    item_ids = [
+        item.id
+        for item in _fixture_items(total=201, verified_unanswerable=0, unverified_answerable=0)
+    ]
+    verification_ids: list[str] = []
+    state = replay(converted / "ledger")
+    for rank, item_id in enumerate(item_ids):
+        if item_id == EXCLUDED_ID:
+            continue
+        current = state.items[item_id].snapshot
+        if rank <= 40:
+            snapshot = current.model_copy(
+                update={
+                    "category": "factual_lookup",
+                    "answerability_class": "D",
+                    "expected_behavior": "evidence_based_abstention",
+                    "answerable": False,
+                    "legacy_answerable": None,
+                    "reference_answer": "",
+                    "verified": False,
+                    "verified_by": None,
+                    "verified_at": None,
+                }
+            )
+            state = _append_fixture_event_fast(
+                converted / "ledger",
+                state,
+                make_revision_spec(
+                    snapshot,
+                    answerability_policy_version=ANSWERABILITY_POLICY_VERSION,
+                    source_ref=None,
+                    actor="fixture-human",
+                    state=state,
+                ),
+            )
+            verification_ids.append(item_id)
+        elif rank == 41:
+            snapshot = current.model_copy(
+                update={
+                    "category": "factual_lookup",
+                    "answerability_class": "C",
+                    "expected_behavior": "partial_with_uncertainty",
+                    "answerable": False,
+                    "legacy_answerable": None,
+                    "reference_answer": "",
+                    "verified": False,
+                    "verified_by": None,
+                    "verified_at": None,
+                }
+            )
+            state = _append_fixture_event_fast(
+                converted / "ledger",
+                state,
+                make_revision_spec(
+                    snapshot,
+                    answerability_policy_version=ANSWERABILITY_POLICY_VERSION,
+                    source_ref=None,
+                    actor="fixture-human",
+                    state=state,
+                ),
+            )
+            verification_ids.append(item_id)
+        else:
+            snapshot = current.model_copy(
+                update={
+                    "category": "factual_lookup",
+                    "answerability_class": "A",
+                    "expected_behavior": "direct_grounded_answer",
+                    "answerable": True,
+                    "legacy_answerable": None,
+                    "verified": False,
+                    "verified_by": None,
+                    "verified_at": None,
+                }
+            )
+            state = _append_fixture_event_fast(
+                converted / "ledger",
+                state,
+                make_revision_spec(
+                    snapshot,
+                    answerability_policy_version=ANSWERABILITY_POLICY_VERSION,
+                    source_ref=None,
+                    actor="fixture-human",
+                    state=state,
+                ),
+            )
+            if rank <= 80:
+                verification_ids.append(item_id)
+    for item_id in verification_ids:
+        state = _append_fixture_event_fast(
+            converted / "ledger",
+            state,
+            make_verification_spec(state, item_id=item_id, actor="fixture-human"),
+        )
+
+    header = load_dataset_header(converted / "header.json")
+    assert isinstance(header, DatasetHeaderV2)
+    documents: dict[tuple[str, str], str] = {}
+    for entry in state.items.values():
+        for evidence in entry.snapshot.gold_evidence:
+            documents[(evidence.source, evidence.url)] = evidence.quote
+    corpus = PinnedCorpus(header.corpora, header.corpus_version, documents, ())
+    converted_before = _source_tree_bytes(converted)
+    original_before = _source_tree_bytes(original)
+    output_dir = root / "final-v2"
+    plan = promotion.plan_promotion(
+        source_dir=converted,
+        output_dir=output_dir,
+        dataset_version=output_dir.name,
+        seed=17,
+    )
+    assert isinstance(plan, promotion.V2PromotionPlan)
+    assert plan.eligible
+    staged = root / "staged-final-v2"
+    staged.mkdir()
+    manifest = write_staged_v2_output(plan, staged, corpus=corpus)
+    assert _source_tree_bytes(converted) == converted_before
+    assert _source_tree_bytes(original) == original_before
+    assert not output_dir.exists()
+    return converted, staged, corpus, manifest.ledger_head_hash
+
+
+def test_manifest_v2_staged_artifact_is_self_contained_and_corpus_verified(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """Structural replay uses copied provenance; full validation checks local corpus bytes."""
+    _, staged, corpus, ledger_head = _ready_manifest_v2_artifact
+    isolated = tmp_path / "isolated-final"
+    shutil.copytree(staged, isolated)
+
+    manifest = verify_staged_v2_output(isolated)
+    artifact_paths = {
+        path.relative_to(isolated).as_posix() for path in isolated.rglob("*") if path.is_file()
+    }
+    assert artifact_paths == set(manifest.files) | {"manifest.json"}
+    assert not any(
+        marker in relative
+        for relative in artifact_paths
+        for marker in (".tmp-", ".stage-", ".part", ".git/", "README.md", "src/", "tests/")
+    )
+    artifact_bytes = b"".join(
+        (isolated / relative).read_bytes() for relative in sorted(artifact_paths)
+    )
+    assert str(_ready_manifest_v2_artifact[0].resolve()).encode() not in artifact_bytes
+    assert b"C:\\Users\\" not in artifact_bytes
+    assert b"AIza" not in artifact_bytes
+    assert b"sk-" not in artifact_bytes
+    assert manifest.ledger_head_hash == ledger_head
+    assert manifest.ledger_event_count == 481
+    assert manifest.answerability_policy_version == ANSWERABILITY_POLICY_VERSION
+    assert manifest.class_counts["D"] == 40
+    assert manifest.class_counts["C"] == 1
+    assert manifest.candidate_count == 201
+    assert manifest.candidate_accounting == {
+        "candidate_total": 201,
+        "included_total": 200,
+        "excluded_total": 1,
+    }
+    assert manifest.thresholds["eligible_total_actual"] == 200
+    assert manifest.verification_counts["effective_class_d"] == 40
+    assert manifest.verification_counts["effective_class_c"] == 1
+    assert manifest.thresholds["effectively_verified_class_d_actual"] == 40
+    assert manifest.exposure.test_split_provenance == "exposed_validation"
+    mandatory = next(
+        exclusion for exclusion in manifest.exclusions if exclusion.item_id == EXCLUDED_ID
+    )
+    assert mandatory.reason_code == "mandatory_exclusion"
+    assert (
+        manifest.exposure.direct_count
+        + manifest.exposure.section_overlap_count
+        + (manifest.exposure.known_unexposed_count + manifest.exposure.unknown_count)
+        == manifest.exposure.planned_test_total
+    )
+    assert (
+        verify_staged_v2_output(isolated, corpus=corpus, require_full_evidence=True).seal_hash
+        == manifest.seal_hash
+    )
+    with pytest.raises(ManifestV2Error, match="requires the locally pinned corpus"):
+        verify_staged_v2_output(isolated, require_full_evidence=True)
+    with pytest.raises(ValueError, match="Schema-v2 publication is disabled"):
+        promotion.promote_dataset(
+            source_dir=_ready_manifest_v2_artifact[0],
+            output_dir=tmp_path / "blocked-publication",
+            dataset_version="blocked-publication",
+            apply=True,
+        )
+    assert not (tmp_path / "blocked-publication").exists()
+    with pytest.raises(ValueError, match="Final dataset manifest metadata is incomplete"):
+        load_split(isolated, "test", final=True)
+
+
+def test_manifest_v2_writer_emits_identical_complete_artifact_bytes(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """Staging directory names do not enter deterministic finalized artifact bytes."""
+    source, _, corpus, _ = _ready_manifest_v2_artifact
+    output = tmp_path / "fixture-final-v2"
+    plan = promotion.plan_promotion(
+        source_dir=source,
+        output_dir=output,
+        dataset_version=output.name,
+        seed=17,
+    )
+    assert isinstance(plan, promotion.V2PromotionPlan)
+    assert plan.eligible
+    left = tmp_path / "stage-left"
+    right = tmp_path / "stage-right"
+    left.mkdir()
+    right.mkdir()
+    write_staged_v2_output(plan, left, corpus=corpus)
+    write_staged_v2_output(plan, right, corpus=corpus)
+    assert _source_tree_bytes(left) == _source_tree_bytes(right)
+
+
+def test_manifest_v2_rejects_resealed_semantic_verification_tamper(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """Recomputed ordinary hashes and seal cannot make a forged stored verify flag valid."""
+    _, staged, _, _ = _ready_manifest_v2_artifact
+    tampered = tmp_path / "tampered-final"
+    shutil.copytree(staged, tampered)
+    test_path = tampered / "test.jsonl"
+    records = [json.loads(line) for line in test_path.read_text(encoding="utf-8").splitlines()]
+    records[0]["verified"] = False
+    records[0]["verified_by"] = None
+    records[0]["verified_at"] = None
+    test_path.write_text(
+        "".join(
+            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n" for record in records
+        ),
+        encoding="utf-8",
+    )
+    header_path = tampered / "header.json"
+    header = json.loads(header_path.read_text(encoding="utf-8"))
+    header["files"]["test.jsonl"] = file_sha256(test_path)
+    header_path.write_text(json.dumps(header, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    manifest_path = tampered / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"] = {
+        path.relative_to(tampered).as_posix(): file_sha256(path)
+        for path in sorted(tampered.rglob("*"))
+        if path.is_file() and path != manifest_path
+    }
+    manifest["seal_hash"] = calculate_manifest_v2_seal(manifest)
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ManifestV2Error, match="Stored verification flag contradicts replay"):
+        verify_staged_v2_output(tampered)
+
+
+def test_manifest_v2_rejects_ledger_truncation_and_unlisted_payload(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """Truncated event history and files outside the sealed inventory both fail closed."""
+    _, staged, _, _ = _ready_manifest_v2_artifact
+    truncated = tmp_path / "truncated-final"
+    shutil.copytree(staged, truncated)
+    event_files = sorted((truncated / "ledger" / "events").glob("*.json"))
+    event_files[-1].unlink()
+    with pytest.raises(ManifestV2Error):
+        verify_staged_v2_output(truncated)
+
+    extra = tmp_path / "extra-final"
+    shutil.copytree(staged, extra)
+    (extra / "unlisted.txt").write_text("not sealed\n", encoding="utf-8")
+    with pytest.raises(ManifestV2Error, match="inventory or file hash mismatch"):
+        verify_staged_v2_output(extra)
+
+    missing = tmp_path / "missing-payload-final"
+    shutil.copytree(staged, missing)
+    (missing / "tuning.jsonl").unlink()
+    with pytest.raises(ManifestV2Error, match="inventory or file hash mismatch"):
+        verify_staged_v2_output(missing)
+
+
+def test_manifest_v2_rejects_duplicate_id_across_splits_after_reseal(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """Recomputing file hashes cannot make a duplicate split member valid."""
+    _, staged, _, _ = _ready_manifest_v2_artifact
+    duplicate = tmp_path / "duplicate-id-final"
+    shutil.copytree(staged, duplicate)
+    tuning_path = duplicate / "tuning.jsonl"
+    test_path = duplicate / "test.jsonl"
+    tuning_lines = tuning_path.read_text(encoding="utf-8").splitlines()
+    tuning_lines.append(test_path.read_text(encoding="utf-8").splitlines()[0])
+    tuning_path.write_text("\n".join(tuning_lines) + "\n", encoding="utf-8")
+    header_path = duplicate / "header.json"
+    header = json.loads(header_path.read_text(encoding="utf-8"))
+    header["files"]["tuning.jsonl"] = file_sha256(tuning_path)
+    header_path.write_text(json.dumps(header, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    manifest_path = duplicate / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"]["tuning.jsonl"] = file_sha256(tuning_path)
+    manifest["files"]["header.json"] = file_sha256(header_path)
+    manifest["seal_hash"] = calculate_manifest_v2_seal(manifest)
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ManifestV2Error, match="duplicate IDs or overlap"):
+        verify_staged_v2_output(duplicate)
+
+
+def test_manifest_v2_section_validator_rejects_cross_split_evidence_leak(
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """The final-artifact validator rejects a shared evidence section in both splits."""
+    _, staged, _, _ = _ready_manifest_v2_artifact
+    tuning = manifest_v2._read_v2_jsonl(staged / "tuning.jsonl")
+    test = manifest_v2._read_v2_jsonl(staged / "test.jsonl")
+    leaked_test_item = test[0].model_copy(update={"gold_evidence": tuning[0].gold_evidence})
+    with pytest.raises(ManifestV2Error, match="leaks a connected evidence section"):
+        manifest_v2._verify_section_isolation([tuning[0]], [leaked_test_item])
+
+
+def test_manifest_v2_exposure_events_coexist_and_deduplicate_without_verification(
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """Historical and pilot exposure coexist without changing verification."""
+    from dataclasses import replace
+
+    from docspilot.eval.review_v2 import _converted_state
+
+    source, staged, _, _ = _ready_manifest_v2_artifact
+    _, _, state = _converted_state(source)
+    test_items = manifest_v2._read_v2_jsonl(staged / "test.jsonl")
+    direct_item, overlap_item, unknown_item = test_items[:3]
+    pilot_tuning_id = next(
+        item_id
+        for item_id, entry in state.items.items()
+        if item_id not in {item.id for item in test_items} and entry.snapshot.gold_evidence
+    )
+    direct_entry = state.items[direct_item.id]
+    assert direct_entry.source_ref is not None
+    historical_test_ref = direct_entry.source_ref.model_copy(
+        update={"source_file_name": "test.jsonl"}
+    )
+    entries = dict(state.items)
+    entries[direct_item.id] = replace(direct_entry, source_ref=historical_test_ref)
+    state_with_historical_test = replace(state, items=entries)
+    overlap_item = overlap_item.model_copy(
+        update={"gold_evidence": state.items[pilot_tuning_id].snapshot.gold_evidence}
+    )
+    prior_effective = sum(entry.effective_verified for entry in state.items.values())
+
+    exposure = manifest_v2._exposure_metadata(
+        {"tuning": [], "test": [direct_item, overlap_item, unknown_item]},
+        state_with_historical_test,
+        pilot_exposed_ids=frozenset({direct_item.id, pilot_tuning_id}),
+    )
+    assert exposure["historical_test_split_event"]["record_available"] is True
+    assert exposure["pilot_event"]["record_available"] is True
+    assert exposure["direct_ids"] == [direct_item.id]
+    assert exposure["section_overlap_risk_ids"] == [overlap_item.id]
+    assert exposure["unknown_ids"] == [unknown_item.id]
+    assert exposure["known_unexposed_ids"] == []
+    assert exposure["direct_count"] == 1
+    assert exposure["section_overlap_count"] == 1
+    assert exposure["unique_exposed_count"] == 2
+    assert exposure["planned_test_total"] == 3
+    assert sum(entry.effective_verified for entry in state.items.values()) == prior_effective
+
+    sealed = json.loads((staged / "manifest.json").read_text(encoding="utf-8"))
+    changed = json.loads(json.dumps(sealed))
+    changed["exposure"] = exposure
+    assert calculate_manifest_v2_seal(changed) != sealed["seal_hash"]
+
+
+def test_manifest_v2_full_evidence_checks_content_and_class_d_does_not_need_quote(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """Pin identity is not content identity; class-D abstention needs no answer quote."""
+    _, staged, corpus, _ = _ready_manifest_v2_artifact
+    verify_staged_v2_output(staged)
+    test_items = manifest_v2._read_v2_jsonl(staged / "test.jsonl")
+    class_d = next(item for item in test_items if item.answerability_class == "D")
+    manifest_v2._validate_evidence([class_d.model_copy(update={"gold_evidence": []})], corpus)
+
+    changed_documents = dict(corpus.documents)
+    first_key = next(iter(changed_documents))
+    changed_documents[first_key] += " altered content"
+    changed_corpus = PinnedCorpus(
+        corpus.pins, corpus.corpus_version, changed_documents, corpus.sections
+    )
+    changed_pins = dict(corpus.pins)
+    changed_pins["fastapi"] = changed_pins["fastapi"].model_copy(update={"commit": "b" * 40})
+    pin_mismatch_corpus = PinnedCorpus(
+        changed_pins, corpus.corpus_version, corpus.documents, corpus.sections
+    )
+    with pytest.raises(ManifestV2Error, match="pins or corpus version"):
+        verify_staged_v2_output(staged, corpus=pin_mismatch_corpus)
+    with pytest.raises(ManifestV2Error, match="Indexed corpus content fingerprint mismatch"):
+        verify_staged_v2_output(staged, corpus=changed_corpus, require_full_evidence=True)
+
+    missing_quote = class_d.model_copy(
+        update={
+            "gold_evidence": [
+                class_d.gold_evidence[0].model_copy(update={"quote": "not in the pinned page"})
+            ]
+        }
+    )
+    with pytest.raises(ManifestV2Error, match="Evidence quote does not resolve"):
+        manifest_v2._validate_evidence([missing_quote], corpus)
+
+    outside_index = class_d.model_copy(
+        update={
+            "gold_evidence": [
+                class_d.gold_evidence[0].model_copy(
+                    update={"url": "https://docs.example/not-in-the-index"}
+                )
+            ]
+        }
+    )
+    with pytest.raises(ManifestV2Error, match="outside the indexed pinned corpus"):
+        manifest_v2._validate_evidence([outside_index], corpus)
+
+
+def test_manifest_v2_writer_refuses_source_changed_after_plan(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """A source fingerprint change between planning and staging leaves no output files."""
+    source = tmp_path / "mutable-source"
+    shutil.copytree(_ready_manifest_v2_artifact[0], source)
+    output = tmp_path / "not-published"
+    plan = promotion.plan_promotion(
+        source_dir=source,
+        output_dir=output,
+        dataset_version=output.name,
+        seed=17,
+    )
+    assert isinstance(plan, promotion.V2PromotionPlan)
+    staging = tmp_path / "owned-stage"
+    staging.mkdir()
+    with (source / "review_decisions.jsonl").open("ab") as decisions:
+        decisions.write(b"\n")
+    with pytest.raises(ManifestV2Error, match="source changed after planning"):
+        write_staged_v2_output(plan, staging, corpus=_ready_manifest_v2_artifact[2])
+    assert list(staging.iterdir()) == []
+    assert not output.exists()
+
+
+def test_manifest_v2_rejects_duplicate_manifest_json_keys(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """Duplicate object keys are rejected before seal or model interpretation."""
+    _, staged, _, _ = _ready_manifest_v2_artifact
+    duplicate = tmp_path / "duplicate-key-final"
+    shutil.copytree(staged, duplicate)
+    manifest_path = duplicate / "manifest.json"
+    raw = manifest_path.read_text(encoding="utf-8")
+    raw = raw.replace(
+        '"manifest_version": "2.0",',
+        '"manifest_version": "2.0",\n  "manifest_version": "2.0",',
+        1,
+    )
+    manifest_path.write_text(raw, encoding="utf-8")
+    with pytest.raises(ManifestV2Error, match="Duplicate JSON key"):
+        verify_staged_v2_output(duplicate)
+
+
+def test_manifest_v2_canonical_seal_is_deterministic() -> None:
+    """Canonical hashes ignore object insertion order and change with material content."""
+    left = {"manifest_version": "2.0", "files": {"test.jsonl": "a" * 64}}
+    right = {"files": {"test.jsonl": "a" * 64}, "manifest_version": "2.0"}
+    assert canonical_fingerprint(left) == canonical_fingerprint(right)
+    assert calculate_manifest_v2_seal(left) == calculate_manifest_v2_seal(right)
+    right["files"]["test.jsonl"] = "b" * 64
+    assert calculate_manifest_v2_seal(left) != calculate_manifest_v2_seal(right)
+
+
+def test_manifest_v2_rejects_stale_revision_occurrence_after_reseal(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """A newly sealed but stale occurrence commitment cannot override ledger replay."""
+    _, staged, _, _ = _ready_manifest_v2_artifact
+    tampered = tmp_path / "stale-occurrence-final"
+    shutil.copytree(staged, tampered)
+    manifest_path = tampered / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["current_revisions"][0]["revision_event_hash"] = "0" * 64
+    manifest["seal_hash"] = calculate_manifest_v2_seal(manifest)
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ManifestV2Error, match="Current revision commitment mismatch"):
+        verify_staged_v2_output(tampered)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("ledger_head_hash", "not-a-hash", "manifest shape is invalid"),
+        ("manifest_version", "3.0", "manifest shape is invalid"),
+    ],
+)
+def test_manifest_v2_rejects_malformed_hash_and_unsupported_manifest_version(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+    field: str,
+    value: str,
+    message: str,
+) -> None:
+    """Malformed digests and unsupported manifest format versions fail even after resealing."""
+    _, staged, _, _ = _ready_manifest_v2_artifact
+    tampered = tmp_path / f"invalid-{field}"
+    shutil.copytree(staged, tampered)
+    manifest_path = tampered / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest[field] = value
+    manifest["seal_hash"] = calculate_manifest_v2_seal(manifest)
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ManifestV2Error, match=message):
+        verify_staged_v2_output(tampered)
+
+
+def test_manifest_v2_rejects_mandatory_reason_and_resealed_threshold_tampering(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """Exclusion reasons and threshold accounting are recomputed, not trusted from the seal."""
+    _, staged, _, _ = _ready_manifest_v2_artifact
+    tampered = tmp_path / "mandatory-reason"
+    shutil.copytree(staged, tampered)
+    manifest_path = tampered / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mandatory = next(item for item in manifest["exclusions"] if item["item_id"] == EXCLUDED_ID)
+    mandatory["reason"] = "changed reason"
+    manifest["seal_hash"] = calculate_manifest_v2_seal(manifest)
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ManifestV2Error, match="Mandatory exclusion reason"):
+        verify_staged_v2_output(tampered)
+
+    threshold = tmp_path / "threshold-count"
+    shutil.copytree(staged, threshold)
+    threshold_manifest_path = threshold / "manifest.json"
+    threshold_manifest = json.loads(threshold_manifest_path.read_text(encoding="utf-8"))
+    threshold_manifest["thresholds"]["eligible_total_actual"] = 199
+    threshold_manifest["seal_hash"] = calculate_manifest_v2_seal(threshold_manifest)
+    threshold_manifest_path.write_text(
+        json.dumps(threshold_manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ManifestV2Error, match="threshold counts disagree"):
+        verify_staged_v2_output(threshold)
+
+
+def test_manifest_v2_rejects_policy_mismatch_and_traversal_after_reseal(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """A policy contradiction and provenance traversal fail after seal recomputation."""
+    _, staged, _, _ = _ready_manifest_v2_artifact
+    unsupported = tmp_path / "unsupported-policy-final"
+    shutil.copytree(staged, unsupported)
+    header_path = unsupported / "header.json"
+    header = json.loads(header_path.read_text(encoding="utf-8"))
+    header["answerability_policy_version"] = "unknown-policy"
+    header_path.write_text(json.dumps(header, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    manifest_path = unsupported / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["answerability_policy_version"] = "unknown-policy"
+    for revision in manifest["current_revisions"]:
+        revision["answerability_policy_version"] = "unknown-policy"
+    manifest["files"]["header.json"] = file_sha256(header_path)
+    manifest["seal_hash"] = calculate_manifest_v2_seal(manifest)
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ManifestV2Error, match="Schema-v2 manifest shape is invalid"):
+        verify_staged_v2_output(unsupported)
+
+    traversal = tmp_path / "traversal-final"
+    shutil.copytree(staged, traversal)
+    traversal_manifest_path = traversal / "manifest.json"
+    traversal_manifest = json.loads(traversal_manifest_path.read_text(encoding="utf-8"))
+    snapshot = traversal_manifest["source_snapshots"]["promotion_source_v2"]
+    snapshot["files"]["../outside"] = "0" * 64
+    traversal_manifest["seal_hash"] = calculate_manifest_v2_seal(traversal_manifest)
+    traversal_manifest_path.write_text(
+        json.dumps(traversal_manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ManifestV2Error, match="manifest shape is invalid"):
+        verify_staged_v2_output(traversal)
+
+
+def test_manifest_v2_rejects_contradictory_copied_provenance_after_reseal(
+    tmp_path: Path,
+    _ready_manifest_v2_artifact: tuple[Path, Path, PinnedCorpus, str],
+) -> None:
+    """Rehashed promotion-source copies cannot contradict the separately carried final log."""
+    _, staged, _, _ = _ready_manifest_v2_artifact
+    tampered = tmp_path / "contradictory-provenance-final"
+    shutil.copytree(staged, tampered)
+    relative = "review_decisions.jsonl"
+    copied = tampered / "provenance" / "promotion-source-v2" / relative
+    copied.write_bytes(copied.read_bytes() + b" ")
+    manifest_path = tampered / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    promotion_snapshot = manifest["source_snapshots"]["promotion_source_v2"]
+    promotion_snapshot["files"][relative] = file_sha256(copied)
+    promotion_snapshot["fingerprint"] = canonical_fingerprint(promotion_snapshot["files"])
+    payload_name = f"{promotion_snapshot['root']}/{relative}"
+    manifest["files"][payload_name] = file_sha256(copied)
+    manifest["seal_hash"] = calculate_manifest_v2_seal(manifest)
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ManifestV2Error, match="differs from promotion-source snapshot"):
+        verify_staged_v2_output(tampered)
+
+
+def test_manifest_v2_inventory_refuses_symlinks_and_nonregular_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Artifact inventory rejects links and filesystem entries that are not regular files."""
+    target = tmp_path / "target.txt"
+    target.write_text("target", encoding="utf-8")
+    link = tmp_path / "linked.txt"
+    try:
+        link.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"Symlink creation is unavailable on this Windows host: {error}")
+    with pytest.raises(ManifestV2Error, match="Symlink is forbidden"):
+        manifest_v2._inventory(tmp_path)
+
+    link.unlink()
+    original_is_file = Path.is_file
+
+    def is_file(path: Path) -> bool:
+        return False if path == target else original_is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    with pytest.raises(ManifestV2Error, match="Non-regular artifact"):
+        manifest_v2._inventory(tmp_path)
+
+
+def test_v2_empty_eligible_pool_has_null_target_fraction_and_adequacy(
+    tmp_path: Path,
+) -> None:
+    """An unresolved v2 pool has explicit non-assessable split sizing, never a false zero ratio."""
+    converted = _converted_v2_promotion_fixture(tmp_path)
+    output = tmp_path / "empty-plan"
+    plan = promotion.plan_promotion(
+        source_dir=converted,
+        output_dir=output,
+        dataset_version=output.name,
+    )
+    assert isinstance(plan, promotion.V2PromotionPlan)
+    assert plan.split_report["target_size"] is None
+    assert plan.split_report["actual_size"] == 0
+    assert plan.split_report["actual_fraction"] is None
+    assert plan.split_report["adequacy"] == "not_assessable_empty_pool"
+    assert plan.split_report["planned_size"] == 0
+    assert plan.split_report["size_deviation"] is None
+    assert plan.split_report["achieved_fraction"] is None
+    assert plan.split_report["adequacy_status"] == "not_assessable_empty_pool"
+    assert plan.split_counts["test_fraction"] is None
+    assert not output.exists()
 
 
 def test_final_manifest_rejects_unsupported_header_schema(tmp_path: Path) -> None:
