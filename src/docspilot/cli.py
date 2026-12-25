@@ -174,6 +174,14 @@ def main() -> None:
         "eval-dataset-stats", help="regenerate dataset inventory counts from JSONL"
     )
     stats_parser.add_argument("--final", action="store_true")
+    retrieval_eval_parser = subparsers.add_parser(
+        "eval-retrieval", help="run exploratory retrieval metrics on a provisional tuning split"
+    )
+    retrieval_eval_parser.add_argument("--dataset-dir", type=Path, required=True)
+    retrieval_eval_parser.add_argument("--output-dir", type=Path)
+    retrieval_eval_parser.add_argument("--split", choices=("tuning",), default="tuning")
+    retrieval_eval_parser.add_argument("--strategy", choices=STRATEGIES, default="heading")
+    retrieval_eval_parser.add_argument("--top-k", type=int, default=10)
     args = parser.parse_args()
     if args.command == "search":
         settings = get_settings()
@@ -375,6 +383,52 @@ def main() -> None:
 
         write_methodology_counts(root / "docs" / "eval-methodology.md", items)
         print(json.dumps(counts, indent=2, sort_keys=True))
+    elif args.command == "eval-retrieval":
+        root = _repository_root()
+        dataset_dir = (
+            args.dataset_dir if args.dataset_dir.is_absolute() else root / args.dataset_dir
+        )
+        output_dir = args.output_dir or root / "evals" / "reports" / "m4b-exploratory"
+        if not output_dir.is_absolute():
+            output_dir = root / output_dir
+        try:
+            from docspilot.eval.retrieval_eval import run_retrieval_evaluation
+
+            report = run_retrieval_evaluation(
+                dataset_dir,
+                output_dir,
+                split=args.split,
+                strategy=args.strategy,
+                top_k=args.top_k,
+            )
+        except (
+            FileExistsError,
+            FileNotFoundError,
+            RuntimeError,
+            ValueError,
+        ) as error:
+            print(f"Retrieval evaluation stopped: {error}", file=sys.stderr)
+            raise SystemExit(2) from error
+        print(f"{report['label']}")
+        print(f"Saved retrieval results: {output_dir}")
+        print(
+            json.dumps(
+                {
+                    "query_count": report["query_count"],
+                    "source_counts": report["dataset"]["source_counts"],
+                    "excluded_counts": report["dataset"]["excluded_counts"],
+                    "strict_misses_at_10_total": report["strict_misses_at_10_total"],
+                    "strict_misses_at_10_saved": len(report["strict_misses_at_10_saved"]),
+                    "quotes_not_contained_in_any_single_index_chunk": report["quote_fit"][
+                        "quotes_not_contained_in_any_single_index_chunk"
+                    ],
+                    "overall": report["overall"],
+                    "by_source": report["by_source"],
+                },
+                sort_keys=True,
+                indent=2,
+            )
+        )
 
 
 def _ask(query: str, sources: list[str] | None) -> None:

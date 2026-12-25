@@ -161,6 +161,20 @@ implementation turn; the inventory below is regenerated from the JSONL files by
 | Unanswerable | 0 |
 <!-- GENERATED_DATASET_COUNTS_END -->
 
+## Exploratory retrieval evaluation
+
+`docspilot eval-retrieval` runs retrieval-only measurements against an explicit provisional
+schema-v2 tuning split and the locally cached pinned corpus/index. Reports are labeled
+`EXPLORATORY - NOT FINAL BENCHMARK RESULTS`; this command does not read the test split or alter
+dataset files. Its primary match requires the retrieved chunk to have the gold evidence source
+and URL and contain the complete verbatim quote. The separately reported heuristic uses the
+existing two-token evidence overlap matcher. Reports count gold quotes that cannot fit inside any
+single indexed chunk so chunk-boundary limitations remain visible. Strict/heuristic disagreements
+and up to twenty strict misses at rank ten are saved with per-query retrieval results and input
+fingerprints. Synthetic questions were generated from the same documentation corpus, so lexical
+retrieval results may benefit from passage-conditioned wording. These exploratory measurements
+are not final benchmark claims and do not use provisional Class D annotations as ground truth.
+
 ## Schema-v2 finalized artifact contract (Stage 3C)
 
 The internal manifest-v2 contract binds final split bytes, replay-derived ledger state and revision

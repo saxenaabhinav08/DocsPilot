@@ -1,0 +1,272 @@
+"""Offline tests for exploratory retrieval metrics and candidate selection."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from docspilot import cli
+from docspilot.eval import retrieval_eval
+from docspilot.eval.corpus import PinnedCorpus
+from docspilot.eval.dataset import DatasetItemV2, GoldEvidence
+from docspilot.eval.retrieval_eval import (
+    REPORT_LABEL,
+    evaluate_queries,
+    select_evaluation_items,
+    strict_evidence_match,
+)
+from docspilot.ingest.models import Chunk
+from docspilot.retrieval.models import RetrievalResult, ScoredChunk
+
+
+def _evidence(quote: str, *, source: str = "fastapi", url: str = "https://docs/a") -> GoldEvidence:
+    return GoldEvidence(source=source, url=url, heading_path=["Evidence"], quote=quote)
+
+
+def _item(
+    item_id: str,
+    *,
+    source: str = "fastapi",
+    evidence: list[GoldEvidence] | None = None,
+) -> DatasetItemV2:
+    return DatasetItemV2(
+        id=item_id,
+        question=f"Question {item_id}?",
+        category="factual_lookup",
+        answerability_class="A",
+        expected_behavior="direct_grounded_answer",
+        answerable=True,
+        legacy_answerable=None,
+        source=source,
+        gold_evidence=(
+            evidence
+            if evidence is not None
+            else [_evidence("alpha beta gamma delta", source=source)]
+        ),
+        reference_answer="A fixture answer.",
+        split="tuning",
+        verified=False,
+        verified_by=None,
+        verified_at=None,
+        generated_with={
+            "provider": "human",
+            "model": "fixture",
+            "prompt_hash": "a" * 64,
+            "temperature": None,
+        },
+        corpus_version="fixture-corpus",
+    )
+
+
+def _chunk(
+    text: str,
+    *,
+    source: str = "fastapi",
+    url: str = "https://docs/a",
+    chunk_id: str = "chunk",
+) -> Chunk:
+    return Chunk(
+        id=chunk_id,
+        text=text,
+        source=source,
+        url=url,
+        heading_path=("Evidence",),
+        version="fixture",
+        license="MIT",
+        content_hash=chunk_id,
+    )
+
+
+def _retrieval(chunks: list[Chunk], query: str = "fixture") -> RetrievalResult:
+    return RetrievalResult(
+        query=query,
+        rewritten_query=query,
+        chunks=[ScoredChunk(chunk, 1.0 / rank) for rank, chunk in enumerate(chunks, start=1)],
+        timings={"retrieve": 0.001},
+    )
+
+
+def test_strict_match_requires_correct_document_and_full_verbatim_quote() -> None:
+    evidence = _evidence("alpha beta gamma delta")
+
+    assert strict_evidence_match(_chunk("prefix alpha beta gamma delta suffix"), evidence)
+    assert not strict_evidence_match(_chunk("alpha beta gamma", chunk_id="partial"), evidence)
+    assert not strict_evidence_match(
+        _chunk("alpha beta gamma delta", url="https://docs/other"), evidence
+    )
+    assert not strict_evidence_match(_chunk("alpha beta gamma delta", source="pydantic"), evidence)
+
+
+def test_metrics_separate_strict_and_two_token_heuristic_and_count_unfit_quotes() -> None:
+    item = _item("q1", evidence=[_evidence("alpha beta gamma delta")])
+    rank_one = _chunk("alpha beta appears here, but the full quote does not", chunk_id="one")
+    rank_two = _chunk("alpha beta gamma delta", chunk_id="two")
+    split_quote_chunks = [
+        _chunk("before alpha beta", chunk_id="split-a"),
+        _chunk("gamma delta after", chunk_id="split-b"),
+    ]
+
+    result = evaluate_queries(
+        [item],
+        lambda _query, _top_k: _retrieval([rank_one, rank_two]),
+        chunks_by_source={"fastapi": [rank_one, rank_two, *split_quote_chunks]},
+    )
+
+    assert result["overall"]["strict"]["hit_rate@1"] == 0.0
+    assert result["overall"]["heuristic"]["hit_rate@1"] == 1.0
+    assert result["overall"]["strict"]["mrr@10"] == 0.5
+    assert result["strict_heuristic_disagreements"]
+    assert result["quote_fit"] == {
+        "gold_quotes_total": 1,
+        "quotes_not_contained_in_any_single_index_chunk": 0,
+        "questions_with_at_least_one_unfit_quote": 0,
+        "unfit_by_source": {},
+    }
+
+
+def test_quote_fit_reports_a_span_split_across_chunks() -> None:
+    item = _item("q2", evidence=[_evidence("alpha beta gamma delta")])
+    split_chunks = [
+        _chunk("alpha beta"),
+        _chunk("gamma delta", chunk_id="right-half"),
+    ]
+
+    result = evaluate_queries(
+        [item],
+        lambda _query, _top_k: _retrieval(split_chunks),
+        chunks_by_source={"fastapi": split_chunks},
+    )
+
+    assert result["quote_fit"]["gold_quotes_total"] == 1
+    assert result["quote_fit"]["quotes_not_contained_in_any_single_index_chunk"] == 1
+    assert result["quote_fit"]["questions_with_at_least_one_unfit_quote"] == 1
+    assert result["strict_misses_at_10_total"] == 1
+    assert len(result["strict_misses_at_10_saved"]) == 1
+
+
+def test_quote_fit_uses_evidence_source_for_cross_source_evidence() -> None:
+    evidence = _evidence("pydantic evidence phrase", source="pydantic", url="https://docs/b")
+    item = _item("q-cross", source="fastapi", evidence=[evidence])
+    evidence_chunk = _chunk(
+        "prefix pydantic evidence phrase suffix",
+        source="pydantic",
+        url="https://docs/b",
+        chunk_id="cross-source",
+    )
+
+    result = evaluate_queries(
+        [item],
+        lambda _query, _top_k: _retrieval([evidence_chunk]),
+        chunks_by_source={"pydantic": [evidence_chunk]},
+    )
+
+    assert result["quote_fit"]["quotes_not_contained_in_any_single_index_chunk"] == 0
+    assert result["per_query"][0]["gold_evidence"][0]["fits_single_index_chunk"] is True
+    assert result["overall"]["strict"]["hit_rate@1"] == 1.0
+
+
+def test_evaluation_selection_excludes_only_required_records_and_accounts_for_reasons() -> None:
+    docs = {
+        ("fastapi", "https://docs/a"): "alpha beta gamma delta",
+        ("pydantic", "https://docs/b"): "pydantic evidence phrase",
+    }
+    corpus = PinnedCorpus({}, "fixture-corpus", docs, ())
+    mandatory = _item("9c3c8721ccc37b35b4dc")
+    rejected = _item("rejected")
+    ledger_rejected = _item("ledger-rejected")
+    no_evidence = _item("no-evidence", evidence=[])
+    invalid = _item("invalid", evidence=[_evidence("missing quote")])
+    good = _item(
+        "good",
+        source="pydantic",
+        evidence=[_evidence("pydantic evidence phrase", source="pydantic", url="https://docs/b")],
+    )
+
+    selected, excluded = select_evaluation_items(
+        [mandatory, rejected, ledger_rejected, no_evidence, invalid, good],
+        corpus,
+        historical_rejected_ids={"rejected"},
+        ledger_rejected_ids={"ledger-rejected"},
+    )
+
+    assert [item.id for item in selected] == ["good"]
+    assert excluded == {
+        "historically_or_ledger_rejected": 2,
+        "invalid_or_unresolving_evidence": 1,
+        "mandatory_exclusion": 1,
+        "no_gold_evidence": 1,
+    }
+
+
+def test_top_k_must_cover_the_declared_metric_cutoffs() -> None:
+    with pytest.raises(ValueError, match="at least 10"):
+        evaluate_queries([], lambda _query, _top_k: _retrieval([]), chunks_by_source={}, top_k=5)
+
+
+def test_report_label_is_explicitly_exploratory() -> None:
+    assert REPORT_LABEL == "EXPLORATORY - NOT FINAL BENCHMARK RESULTS"
+
+
+def test_eval_retrieval_cli_is_thin_and_prints_exploratory_summary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    captured: dict[str, object] = {}
+    report = {
+        "label": REPORT_LABEL,
+        "query_count": 147,
+        "dataset": {"source_counts": {"fastapi": 83, "pydantic": 64}, "excluded_counts": {}},
+        "strict_misses_at_10_total": 20,
+        "strict_misses_at_10_saved": [{}] * 20,
+        "quote_fit": {"quotes_not_contained_in_any_single_index_chunk": 2},
+        "overall": {"strict": {}, "heuristic": {}},
+        "by_source": {},
+    }
+
+    def run(
+        dataset_dir: Path, output_dir: Path, *, split: str, strategy: str, top_k: int
+    ) -> dict[str, object]:
+        captured.update(
+            {
+                "dataset_dir": dataset_dir,
+                "output_dir": output_dir,
+                "split": split,
+                "strategy": strategy,
+                "top_k": top_k,
+            }
+        )
+        return report
+
+    monkeypatch.setattr(cli, "_repository_root", lambda: tmp_path)
+    monkeypatch.setattr(retrieval_eval, "run_retrieval_evaluation", run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "docspilot",
+            "eval-retrieval",
+            "--dataset-dir",
+            "prepared-fixture",
+            "--strategy",
+            "heading",
+            "--split",
+            "tuning",
+            "--top-k",
+            "10",
+        ],
+    )
+
+    cli.main()
+
+    output = capsys.readouterr().out
+    assert captured == {
+        "dataset_dir": tmp_path / "prepared-fixture",
+        "output_dir": tmp_path / "evals" / "reports" / "m4b-exploratory",
+        "split": "tuning",
+        "strategy": "heading",
+        "top_k": 10,
+    }
+    assert REPORT_LABEL in output
+    assert json.loads(output.split("\n", 2)[2])["query_count"] == 147
