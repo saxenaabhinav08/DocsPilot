@@ -45,6 +45,13 @@ class FixtureEmbedder:
         return vectors
 
 
+def _winerror_5() -> PermissionError:
+    """Build the Windows sharing-error shape without depending on the host OS."""
+    error = PermissionError("sharing violation")
+    error.winerror = 5  # type: ignore[attr-defined]
+    return error
+
+
 def _fixture_corpus() -> PinnedCorpus:
     """Create local docs and a matching immutable source pin."""
     from docspilot.eval.dataset import CorpusPin
@@ -409,6 +416,183 @@ def test_extend_write_failure_leaves_no_partial_directory(
         path.name: path.read_bytes() for path in source.iterdir() if path.is_file()
     } == source_snapshot
     assert not list(source.parent.glob(".*.tmp-*"))
+
+
+def test_extend_write_retries_transient_winerror_5_and_preserves_rejections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Extension uses the shared bounded rename retry and keeps reviewed history intact."""
+    import docspilot.eval.prepare as prepare
+
+    source, corpus, original_items = _write_reviewed_source(tmp_path)
+    source_snapshot = {path.name: path.read_bytes() for path in source.iterdir() if path.is_file()}
+    questions = tmp_path / "handwritten.jsonl"
+    question = "Does FastAPI support transient rename retry fixtures?"
+    questions.write_text(
+        json.dumps({"source": "fastapi", "question": question}) + "\n", encoding="utf-8"
+    )
+    _patch_extension(monkeypatch, corpus)
+    preview = extension.extend_dataset(
+        source_dir=source,
+        questions_path=questions,
+        corpus_cache=tmp_path / "cache",
+    )
+    real_rename = extension.os.rename
+    attempts = 0
+    delays: list[float] = []
+
+    def transient(source_path: object, destination_path: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _winerror_5()
+        real_rename(source_path, destination_path)
+
+    monkeypatch.setattr(prepare.sys, "platform", "win32")
+    monkeypatch.setattr(extension.os, "rename", transient)
+    monkeypatch.setattr(prepare.time, "sleep", delays.append)
+    result = extension.extend_dataset(
+        source_dir=source,
+        questions_path=questions,
+        corpus_cache=tmp_path / "cache",
+        write=True,
+    )
+
+    assert result.output_dir == preview.output_dir
+    assert attempts == 2 and delays == [0.05]
+    assert result.output_dir.is_dir()
+    assert (source / "review_decisions.jsonl").read_bytes() == source_snapshot[
+        "review_decisions.jsonl"
+    ]
+    assert (result.output_dir / "review_decisions.jsonl").read_bytes() == source_snapshot[
+        "review_decisions.jsonl"
+    ]
+    extended = load_jsonl(result.output_dir / "tuning.jsonl")
+    assert any(item.question == question for item in extended)
+    assert all(item.id != original_items[1].id for item in extended)
+    assert not list(source.parent.glob(".*.tmp-*"))
+
+
+def test_extend_write_persistent_winerror_5_cleans_only_owned_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exhaustion re-raises the final sharing error without publishing or changing source."""
+    import docspilot.eval.prepare as prepare
+
+    source, corpus, _ = _write_reviewed_source(tmp_path)
+    source_snapshot = {path.name: path.read_bytes() for path in source.iterdir() if path.is_file()}
+    questions = tmp_path / "handwritten.jsonl"
+    questions.write_text(
+        json.dumps({"source": "fastapi", "question": "Does FastAPI support rename retries?"})
+        + "\n",
+        encoding="utf-8",
+    )
+    _patch_extension(monkeypatch, corpus)
+    preview = extension.extend_dataset(
+        source_dir=source, questions_path=questions, corpus_cache=tmp_path / "cache"
+    )
+    attempts = 0
+    delays: list[float] = []
+    final_error: PermissionError | None = None
+
+    def persistent(_: object, __: object) -> None:
+        nonlocal attempts, final_error
+        attempts += 1
+        final_error = _winerror_5()
+        raise final_error
+
+    monkeypatch.setattr(prepare.sys, "platform", "win32")
+    monkeypatch.setattr(extension.os, "rename", persistent)
+    monkeypatch.setattr(prepare.time, "sleep", delays.append)
+    with pytest.raises(PermissionError, match="sharing violation") as caught:
+        extension.extend_dataset(
+            source_dir=source,
+            questions_path=questions,
+            corpus_cache=tmp_path / "cache",
+            write=True,
+        )
+
+    assert caught.value is final_error
+    assert attempts == 5 and delays == [0.05, 0.1, 0.2, 0.4]
+    assert not preview.output_dir.exists()
+    assert not list(source.parent.glob(".*.tmp-*"))
+    assert {path.name: path.read_bytes() for path in source.iterdir() if path.is_file()} == (
+        source_snapshot
+    )
+
+
+def test_extend_write_refuses_destination_created_during_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A destination appearing during backoff is preserved and never overwritten."""
+    import docspilot.eval.prepare as prepare
+
+    source, corpus, _ = _write_reviewed_source(tmp_path)
+    questions = tmp_path / "handwritten.jsonl"
+    questions.write_text(
+        json.dumps({"source": "fastapi", "question": "Does FastAPI support retry races?"}) + "\n",
+        encoding="utf-8",
+    )
+    _patch_extension(monkeypatch, corpus)
+    preview = extension.extend_dataset(
+        source_dir=source, questions_path=questions, corpus_cache=tmp_path / "cache"
+    )
+    attempts = 0
+
+    def fail_once(_: object, __: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise _winerror_5()
+
+    def take_destination(_: float) -> None:
+        preview.output_dir.mkdir()
+        (preview.output_dir / "keep").write_bytes(b"existing destination")
+
+    monkeypatch.setattr(prepare.sys, "platform", "win32")
+    monkeypatch.setattr(extension.os, "rename", fail_once)
+    monkeypatch.setattr(prepare.time, "sleep", take_destination)
+    with pytest.raises(FileExistsError, match="Extension output appeared"):
+        extension.extend_dataset(
+            source_dir=source,
+            questions_path=questions,
+            corpus_cache=tmp_path / "cache",
+            write=True,
+        )
+
+    assert attempts == 1
+    assert (preview.output_dir / "keep").read_bytes() == b"existing destination"
+    assert not list(source.parent.glob(".*.tmp-*"))
+
+
+def test_shared_staged_rename_refuses_missing_source_during_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shared helper verifies staging-source validity after each retry delay."""
+    import shutil
+
+    import docspilot.eval.prepare as prepare
+
+    source = tmp_path / "owned-stage"
+    source.mkdir()
+    destination = tmp_path / "published"
+    attempts = 0
+
+    def fail_once(_: object, __: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise _winerror_5()
+
+    monkeypatch.setattr(prepare.sys, "platform", "win32")
+    monkeypatch.setattr(prepare.os, "rename", fail_once)
+    monkeypatch.setattr(prepare.time, "sleep", lambda _: shutil.rmtree(source))
+    with pytest.raises(FileNotFoundError, match="Staged output staging directory disappeared"):
+        prepare._rename_staged_directory(source, destination)
+    assert attempts == 1
+    assert not destination.exists()
 
 
 def test_eval_extend_cli_exposes_preview_and_explicit_write_flag(

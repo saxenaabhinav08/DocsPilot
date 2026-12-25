@@ -28,7 +28,11 @@ from docspilot.eval.dataset import (
     load_jsonl,
     make_item,
 )
-from docspilot.eval.prepare import MINIMUM_TOTAL, MINIMUM_UNANSWERABLE
+from docspilot.eval.prepare import (
+    MINIMUM_TOTAL,
+    MINIMUM_UNANSWERABLE,
+    _rename_staged_directory,
+)
 from docspilot.eval.review import _PROVISIONAL_NOTICE, _dataset_is_sealed
 from docspilot.retrieval.components import SentenceTransformerEmbedder
 
@@ -478,7 +482,7 @@ def _write_extension(
             raise RuntimeError("Extension changed the corpus pins")
         if corpus_version(header.corpora) != expected_corpus_version:
             raise RuntimeError("Extension output corpus metadata changed unexpectedly")
-        os.rename(staging, destination)
+        _rename_staged_directory(staging, destination, output_label="Extension output")
     except Exception:
         if staging.exists():
             shutil.rmtree(staging)

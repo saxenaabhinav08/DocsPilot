@@ -276,7 +276,9 @@ def _replace_prepared_directory(source: Path, destination: Path) -> None:
                 ) from error
 
 
-def _rename_prepared_directory(source: Path, destination: Path) -> None:
+def _rename_staged_directory(
+    source: Path, destination: Path, *, output_label: str = "Staged output"
+) -> None:
     """Retry transient Windows sharing failures without changing rename semantics.
 
     This keeps ``os.rename``'s destination behavior for callers that must not
@@ -298,21 +300,26 @@ def _rename_prepared_directory(source: Path, destination: Path) -> None:
                 raise
             if os.path.lexists(destination):
                 raise FileExistsError(
-                    f"Prepared output appeared during rename retry: {destination}"
+                    f"{output_label} appeared during rename retry: {destination}"
                 ) from error
             if not source.is_dir():
                 raise FileNotFoundError(
-                    f"Prepared staging directory disappeared during rename retry: {source}"
+                    f"{output_label} staging directory disappeared during rename retry: {source}"
                 ) from error
             time.sleep(_WINDOWS_RENAME_DELAYS_SECONDS[attempt])
             if os.path.lexists(destination):
                 raise FileExistsError(
-                    f"Prepared output appeared during rename retry: {destination}"
+                    f"{output_label} appeared during rename retry: {destination}"
                 ) from error
             if not source.is_dir():
                 raise FileNotFoundError(
-                    f"Prepared staging directory disappeared during rename retry: {source}"
+                    f"{output_label} staging directory disappeared during rename retry: {source}"
                 ) from error
+
+
+def _rename_prepared_directory(source: Path, destination: Path) -> None:
+    """Preserve the prepare-specific name and diagnostics for existing callers."""
+    _rename_staged_directory(source, destination, output_label="Prepared output")
 
 
 def _sha256(path: Path) -> str:
