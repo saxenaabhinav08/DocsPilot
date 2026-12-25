@@ -33,7 +33,7 @@ from docspilot.eval.dataset import (
 from docspilot.eval.ledger import replay
 from docspilot.ingest.indexer import make_chunks
 from docspilot.ingest.models import Chunk, Document
-from docspilot.retrieval.components import BasicQueryRewriter, SentenceTransformerEmbedder
+from docspilot.retrieval.components import BasicQueryRewriter, Embedder, SentenceTransformerEmbedder
 from docspilot.retrieval.models import RetrievalResult, ScoredChunk
 from docspilot.retrieval.multisource import MultiSourceRetrievalService
 
@@ -357,6 +357,40 @@ def _verify_index_matches_corpus(
     return indexes
 
 
+def _retrieval_mode_components(mode: str) -> tuple[bool, bool, bool]:
+    """Return dense, BM25 and fusion switches for a supported retrieval mode."""
+    mode_components = {
+        "hybrid": (True, True, True),
+        "bm25": (False, True, False),
+        "dense": (True, False, False),
+    }
+    try:
+        return mode_components[mode]
+    except KeyError as error:
+        raise ValueError(f"Unsupported retrieval mode: {mode!r}") from error
+
+
+def _retrieval_mode_metadata(mode: str, embedding_model: str) -> dict[str, Any]:
+    """Describe the actual per-source components and always-on source fusion."""
+    dense_enabled, bm25_enabled, hybrid_enabled = _retrieval_mode_components(mode)
+    return {
+        "retrieval_mode": mode,
+        "embedding_model": embedding_model if dense_enabled else None,
+        "dense_enabled": dense_enabled,
+        "bm25_enabled": bm25_enabled,
+        "hybrid_enabled": hybrid_enabled,
+        "source_fusion_enabled": True,
+        "source_fusion_method": "rrf_across_sources",
+    }
+
+
+def _create_mode_embedder(embedding_model: str, *, dense_enabled: bool) -> Embedder | None:
+    """Create the local embedder only for modes that execute dense retrieval."""
+    if not dense_enabled:
+        return None
+    return SentenceTransformerEmbedder(embedding_model, local_files_only=True)
+
+
 def _format_report(report: dict[str, Any]) -> str:
     """Render a concise Markdown summary with saved misses and disagreements."""
     lines = [
@@ -365,6 +399,11 @@ def _format_report(report: dict[str, Any]) -> str:
         f"- Commit: `{report['commit']}`",
         f"- Dataset: `{report['dataset']['dataset_version']}`",
         f"- Corpus fingerprint: `{report['corpus']['content_fingerprint']}`",
+        f"- Retrieval mode: `{report['retrieval_config']['retrieval_mode']}`",
+        f"- Per-source components: dense={report['retrieval_config']['dense_enabled']}, "
+        f"BM25={report['retrieval_config']['bm25_enabled']}, "
+        f"dense/BM25 RRF={report['retrieval_config']['hybrid_enabled']}",
+        "- Cross-source fusion: RRF enabled for all modes.",
         f"- Eligible denominator: **{report['query_count']}** evidence-bearing tuning questions",
         "- Primary metric: strict source/URL plus full verbatim quote inside one retrieved chunk.",
         "- Secondary metric: heuristic two-token overlap; not the primary result.",
@@ -450,10 +489,12 @@ def run_retrieval_evaluation(
     split: str = "tuning",
     strategy: str = "heading",
     top_k: int = 10,
+    retrieval_mode: str = "hybrid",
 ) -> dict[str, Any]:
-    """Run the local hybrid baseline on a provisional schema-v2 tuning split."""
+    """Run one local retrieval mode on a provisional schema-v2 tuning split."""
     if split != "tuning":
         raise ValueError("Exploratory retrieval evaluation is tuning-only")
+    dense_enabled, bm25_enabled, hybrid_enabled = _retrieval_mode_components(retrieval_mode)
     if top_k < max(METRIC_CUTOFFS):
         raise ValueError("top_k must be at least 10")
     if output_dir.exists():
@@ -509,7 +550,7 @@ def run_retrieval_evaluation(
     local_settings = settings.model_copy(update={"qdrant_url": None})
     client = create_qdrant_client(local_settings, root / ".data" / "qdrant")
     try:
-        embedder = SentenceTransformerEmbedder(settings.embedding_model, local_files_only=True)
+        embedder = _create_mode_embedder(settings.embedding_model, dense_enabled=dense_enabled)
         service = MultiSourceRetrievalService(
             client,
             root / "sources.yaml",
@@ -517,9 +558,9 @@ def run_retrieval_evaluation(
             embedding_model=settings.embedding_model,
             embedder=embedder,
             rewriter=BasicQueryRewriter(),
-            dense_enabled=True,
-            bm25_enabled=True,
-            hybrid_enabled=True,
+            dense_enabled=dense_enabled,
+            bm25_enabled=bm25_enabled,
+            hybrid_enabled=hybrid_enabled,
             rerank_enabled=False,
             rewrite_enabled=False,
             candidate_k=settings.retrieval_candidate_k,
@@ -575,10 +616,7 @@ def run_retrieval_evaluation(
         },
         "retrieval_config": {
             "strategy": strategy,
-            "embedding_model": settings.embedding_model,
-            "dense_enabled": True,
-            "bm25_enabled": True,
-            "hybrid_enabled": True,
+            **_retrieval_mode_metadata(retrieval_mode, settings.embedding_model),
             "rerank_enabled": False,
             "rewrite_enabled": False,
             "candidate_k": settings.retrieval_candidate_k,

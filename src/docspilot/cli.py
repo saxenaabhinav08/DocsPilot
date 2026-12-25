@@ -182,6 +182,9 @@ def main() -> None:
     retrieval_eval_parser.add_argument("--split", choices=("tuning",), default="tuning")
     retrieval_eval_parser.add_argument("--strategy", choices=STRATEGIES, default="heading")
     retrieval_eval_parser.add_argument("--top-k", type=int, default=10)
+    retrieval_eval_parser.add_argument(
+        "--retrieval-mode", choices=("hybrid", "bm25", "dense"), default="hybrid"
+    )
     args = parser.parse_args()
     if args.command == "search":
         settings = get_settings()
@@ -400,6 +403,7 @@ def main() -> None:
                 split=args.split,
                 strategy=args.strategy,
                 top_k=args.top_k,
+                retrieval_mode=args.retrieval_mode,
             )
         except (
             FileExistsError,

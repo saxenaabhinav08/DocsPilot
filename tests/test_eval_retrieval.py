@@ -14,12 +14,18 @@ from docspilot.eval.corpus import PinnedCorpus
 from docspilot.eval.dataset import DatasetItemV2, GoldEvidence
 from docspilot.eval.retrieval_eval import (
     REPORT_LABEL,
+    _create_mode_embedder,
+    _retrieval_mode_components,
+    _retrieval_mode_metadata,
     evaluate_queries,
+    run_retrieval_evaluation,
     select_evaluation_items,
     strict_evidence_match,
 )
 from docspilot.ingest.models import Chunk
 from docspilot.retrieval.models import RetrievalResult, ScoredChunk
+from docspilot.retrieval.multisource import MultiSourceRetrievalService
+from test_multisource_retrieval import FakeQdrant, FixtureEmbedder, write_sources
 
 
 def _evidence(quote: str, *, source: str = "fastapi", url: str = "https://docs/a") -> GoldEvidence:
@@ -210,8 +216,118 @@ def test_report_label_is_explicitly_exploratory() -> None:
     assert REPORT_LABEL == "EXPLORATORY - NOT FINAL BENCHMARK RESULTS"
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("hybrid", (True, True, True)),
+        ("bm25", (False, True, False)),
+        ("dense", (True, False, False)),
+    ],
+)
+def test_mode_metadata_maps_to_actual_service_components(
+    mode: str, expected: tuple[bool, bool, bool]
+) -> None:
+    assert _retrieval_mode_components(mode) == expected
+    dense, bm25, hybrid = expected
+    metadata = _retrieval_mode_metadata(mode, "fixture-model")
+    assert metadata == {
+        "retrieval_mode": mode,
+        "embedding_model": "fixture-model" if dense else None,
+        "dense_enabled": dense,
+        "bm25_enabled": bm25,
+        "hybrid_enabled": hybrid,
+        "source_fusion_enabled": True,
+        "source_fusion_method": "rrf_across_sources",
+    }
+
+
+def test_bm25_mode_does_not_initialize_dense_embedder(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_if_called(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("BM25-only evaluation must not construct a dense embedder")
+
+    monkeypatch.setattr(retrieval_eval, "SentenceTransformerEmbedder", fail_if_called)
+
+    assert _create_mode_embedder("fixture-model", dense_enabled=False) is None
+
+
+@pytest.mark.parametrize("mode", ["bm25", "dense", "hybrid"])
+def test_each_mode_runs_only_its_enabled_retrieval_components(mode: str, tmp_path: Path) -> None:
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    dense_enabled, bm25_enabled, hybrid_enabled = _retrieval_mode_components(mode)
+    service = MultiSourceRetrievalService(
+        client,
+        sources_file,
+        strategy="heading",
+        embedding_model="fixture-model",
+        embedder=FixtureEmbedder() if dense_enabled else None,
+        dense_enabled=dense_enabled,
+        bm25_enabled=bm25_enabled,
+        hybrid_enabled=hybrid_enabled,
+        candidate_k=20,
+    )
+
+    result = service.search("validation", top_k=10)
+    stages = set(result.timings)
+
+    if mode == "bm25":
+        assert "bm25" in stages
+        assert "dense" not in stages
+        assert "query_embedding" not in stages
+        assert all(index.bm25 is not None for index in service.indexes.values())
+    elif mode == "dense":
+        assert "dense" in stages
+        assert "query_embedding" in stages
+        assert "bm25" not in stages
+        assert all(index.bm25 is None for index in service.indexes.values())
+    else:
+        assert {"dense", "query_embedding", "bm25"} <= stages
+
+
+def test_candidate_selection_is_identical_for_every_retrieval_mode() -> None:
+    items = [_item("shared"), _item("without-evidence", evidence=[])]
+    corpus = PinnedCorpus(
+        {}, "fixture-corpus", {("fastapi", "https://docs/a"): "alpha beta gamma delta"}, ()
+    )
+    selected_by_mode = {
+        mode: [
+            item.id
+            for item in select_evaluation_items(
+                items, corpus, historical_rejected_ids=set(), ledger_rejected_ids=set()
+            )[0]
+        ]
+        for mode in ("hybrid", "bm25", "dense")
+    }
+
+    assert selected_by_mode == {"hybrid": ["shared"], "bm25": ["shared"], "dense": ["shared"]}
+
+
+def test_existing_report_directory_is_not_overwritten(tmp_path: Path) -> None:
+    output = tmp_path / "existing-report"
+    output.mkdir()
+    before = sorted(path.name for path in output.iterdir())
+
+    with pytest.raises(FileExistsError, match="Refusing to overwrite"):
+        run_retrieval_evaluation(tmp_path / "missing-dataset", output)
+
+    assert sorted(path.name for path in output.iterdir()) == before
+
+
+@pytest.mark.parametrize(
+    ("mode_args", "expected_mode"),
+    [
+        ([], "hybrid"),
+        (["--retrieval-mode", "bm25"], "bm25"),
+        (["--retrieval-mode", "dense"], "dense"),
+    ],
+)
 def test_eval_retrieval_cli_is_thin_and_prints_exploratory_summary(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    mode_args: list[str],
+    expected_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     captured: dict[str, object] = {}
     report = {
@@ -226,7 +342,13 @@ def test_eval_retrieval_cli_is_thin_and_prints_exploratory_summary(
     }
 
     def run(
-        dataset_dir: Path, output_dir: Path, *, split: str, strategy: str, top_k: int
+        dataset_dir: Path,
+        output_dir: Path,
+        *,
+        split: str,
+        strategy: str,
+        top_k: int,
+        retrieval_mode: str,
     ) -> dict[str, object]:
         captured.update(
             {
@@ -235,6 +357,7 @@ def test_eval_retrieval_cli_is_thin_and_prints_exploratory_summary(
                 "split": split,
                 "strategy": strategy,
                 "top_k": top_k,
+                "retrieval_mode": retrieval_mode,
             }
         )
         return report
@@ -255,7 +378,8 @@ def test_eval_retrieval_cli_is_thin_and_prints_exploratory_summary(
             "tuning",
             "--top-k",
             "10",
-        ],
+        ]
+        + mode_args,
     )
 
     cli.main()
@@ -267,6 +391,7 @@ def test_eval_retrieval_cli_is_thin_and_prints_exploratory_summary(
         "split": "tuning",
         "strategy": "heading",
         "top_k": 10,
+        "retrieval_mode": expected_mode,
     }
     assert REPORT_LABEL in output
     assert json.loads(output.split("\n", 2)[2])["query_count"] == 147

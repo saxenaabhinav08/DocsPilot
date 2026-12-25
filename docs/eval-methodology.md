@@ -175,6 +175,13 @@ fingerprints. Synthetic questions were generated from the same documentation cor
 retrieval results may benefit from passage-conditioned wording. These exploratory measurements
 are not final benchmark claims and do not use provisional Class D annotations as ground truth.
 
+The `--retrieval-mode` option compares `hybrid` (the default), `bm25`, and `dense` using the
+existing service toggles. BM25-only does not construct or query the dense embedder; dense-only
+does not build or query the BM25 index. All modes retain the service's cross-source RRF merge;
+`hybrid` additionally fuses dense and BM25 rankings within each source. Reports record both
+component switches and this shared cross-source fusion behavior. Latencies from separate mode
+processes are exploratory observations, not controlled performance benchmarks.
+
 ## Schema-v2 finalized artifact contract (Stage 3C)
 
 The internal manifest-v2 contract binds final split bytes, replay-derived ledger state and revision
