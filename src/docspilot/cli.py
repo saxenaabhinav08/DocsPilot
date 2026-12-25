@@ -356,6 +356,8 @@ def main() -> None:
         header = load_dataset_header(header_path) if header_path.is_file() else None
         if isinstance(header, DatasetHeaderV2):
             items = load_versioned_split(dataset_dir, "tuning")
+            if not isinstance(items, list):
+                raise ValueError("Finalized schema-v2 stats require an explicit validated loader")
             test_path = dataset_dir / "test.jsonl"
             if test_path.is_file():
                 if test_path.stat().st_size:

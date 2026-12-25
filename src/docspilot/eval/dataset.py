@@ -9,13 +9,18 @@ import random
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_serializer, model_validator
 
 from docspilot.ingest.models import Chunk
+
+if TYPE_CHECKING:
+    from docspilot.eval.corpus import PinnedCorpus
+    from docspilot.eval.manifest_v2 import ManifestV2
 
 Category = Literal[
     "factual_lookup",
@@ -300,6 +305,24 @@ class DatasetHeaderV2(BaseModel):
 DatasetRecord = DatasetItem | DatasetItemV2
 DatasetHeaderRecord = DatasetHeader | DatasetHeaderV2
 SplitRecord = TypeVar("SplitRecord", DatasetItem, DatasetItemV2)
+
+
+@dataclass(frozen=True)
+class StructuralFinalizedV2Split:
+    """A split whose complete artifact, lineage, seal, and ledger passed structural checks."""
+
+    manifest: ManifestV2
+    split: Split
+    items: tuple[DatasetItemV2, ...]
+
+
+@dataclass(frozen=True)
+class FullFinalizedV2Split:
+    """A split whose complete artifact also passed pinned-corpus evidence validation."""
+
+    manifest: ManifestV2
+    split: Split
+    items: tuple[DatasetItemV2, ...]
 
 
 def load_dataset_header(path: Path) -> DatasetHeaderRecord:
@@ -998,8 +1021,13 @@ def load_jsonl(path: Path, *, final: bool = False) -> list[DatasetItem]:
         raise PermissionError("The sealed test split requires the explicit --final flag.")
     if not path.exists():
         return []
+    return _load_v1_jsonl_bytes(path.read_bytes(), path=path)
+
+
+def _load_v1_jsonl_bytes(data: bytes, *, path: Path) -> list[DatasetItem]:
+    """Parse v1 records from the exact bytes held by the caller."""
     items: list[DatasetItem] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line_number, line in enumerate(data.decode("utf-8").splitlines(), start=1):
         if not line:
             continue
         raw = json.loads(line)
@@ -1007,7 +1035,7 @@ def load_jsonl(path: Path, *, final: bool = False) -> list[DatasetItem]:
             if "answerability_class" in raw or "expected_behavior" in raw:
                 raise ValueError(
                     "record schema version mismatch: v2 record found in v1 JSONL; "
-                    "use the dataset header version dispatcher"
+                    f"use the dataset header version dispatcher ({path}:{line_number})"
                 )
             # Only JSON boolean true from a human-reviewed file is recognized as verified.
             raw["verified"] = raw.get("verified") is True
@@ -1027,9 +1055,14 @@ def load_versioned_jsonl(
         raise PermissionError("The sealed test split requires the explicit --final flag.")
     if not path.exists():
         return []
+    return _load_versioned_jsonl_bytes(path.read_bytes(), path=path)
+
+
+def _load_versioned_jsonl_bytes(data: bytes, *, path: Path) -> list[DatasetRecord]:
+    """Parse records from bytes already checked against a versioned header hash."""
     items: list[DatasetRecord] = []
     required_v2_fields = {"answerability_class", "expected_behavior", "answerable"}
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_number, line in enumerate(data.decode("utf-8").splitlines(), start=1):
         if not line:
             continue
         raw = json.loads(line)
@@ -1042,25 +1075,124 @@ def load_versioned_jsonl(
     return items
 
 
+def _contains_v2_artifacts(dataset_dir: Path) -> bool:
+    """Detect schema-v2 markers before a v1 or legacy loader reads records."""
+
+    def no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate metadata key: {key}")
+            result[key] = value
+        return result
+
+    for name in ("ledger", "conversion_provenance.json"):
+        marker = dataset_dir / name
+        try:
+            if marker.exists() or marker.is_symlink():
+                return True
+        except OSError:
+            return True
+    for name in ("header.json", "manifest.json"):
+        marker = dataset_dir / name
+        try:
+            if marker.is_symlink():
+                return True
+            if not marker.is_file():
+                continue
+            raw: object = json.loads(marker.read_bytes(), object_pairs_hook=no_duplicate_keys)
+        except (OSError, ValueError):
+            return True
+        if isinstance(raw, dict) and (
+            raw.get("schema_version") == "2.0"
+            or raw.get("manifest_version") == "2.0"
+            or "answerability_policy_version" in raw
+            or "ledger_event_count" in raw
+        ):
+            return True
+    return False
+
+
+def _load_finalized_v2_items(
+    dataset_dir: Path,
+    split: Split,
+    *,
+    corpus: PinnedCorpus | None,
+    full_validation: bool,
+) -> tuple[ManifestV2, tuple[DatasetItemV2, ...]]:
+    """Validate the complete artifact, then parse the requested split from verified bytes."""
+    from docspilot.eval.manifest_v2 import verify_finalized_v2_artifact
+
+    verified = verify_finalized_v2_artifact(
+        dataset_dir, corpus=corpus, require_full_evidence=full_validation
+    )
+    items = verified.tuning_items if split == "tuning" else verified.test_items
+    return verified.manifest, items
+
+
+def load_finalized_v2_structural(dataset_dir: Path, split: Split) -> StructuralFinalizedV2Split:
+    """Load one finalized v2 split after self-contained structural and ledger validation."""
+    manifest, items = _load_finalized_v2_items(
+        dataset_dir, split, corpus=None, full_validation=False
+    )
+    return StructuralFinalizedV2Split(manifest, split, items)
+
+
+def load_finalized_v2_full(
+    dataset_dir: Path, split: Split, *, corpus: PinnedCorpus
+) -> FullFinalizedV2Split:
+    """Load one finalized v2 split after full validation against a local pinned corpus."""
+    manifest, items = _load_finalized_v2_items(
+        dataset_dir, split, corpus=corpus, full_validation=True
+    )
+    return FullFinalizedV2Split(manifest, split, items)
+
+
 def load_versioned_split(
-    dataset_dir: Path, split: Split, *, final: bool = False
-) -> list[DatasetRecord]:
-    """Dispatch a split using its header version and reject unsupported v2 final reads."""
+    dataset_dir: Path,
+    split: Split,
+    *,
+    final: bool = False,
+    validation_level: Literal["structural", "full"] | None = None,
+    corpus: PinnedCorpus | None = None,
+) -> list[DatasetRecord] | StructuralFinalizedV2Split | FullFinalizedV2Split:
+    """Dispatch provisional v1/v2 or explicitly validated finalized v2 split reads."""
     header = load_dataset_header(dataset_dir / "header.json")
     if header.schema_version == "1.0":
+        if _contains_v2_artifacts(dataset_dir):
+            raise ValueError(
+                "manifest/header metadata or schema-v2 artifacts prevent schema-v1 loading"
+            )
+        if validation_level is not None or corpus is not None:
+            raise ValueError("Validation levels and corpus are only valid for finalized schema-v2")
         return cast(list[DatasetRecord], load_split(dataset_dir, split, final=final))
     if final:
-        raise ValueError("Schema-v2 final loading is disabled until Phase 2B")
+        if validation_level == "structural":
+            if corpus is not None:
+                raise ValueError("Structural validation does not accept a corpus")
+            return load_finalized_v2_structural(dataset_dir, split)
+        if validation_level == "full":
+            if corpus is None:
+                raise ValueError("Full evidence validation requires the locally pinned corpus")
+            return load_finalized_v2_full(dataset_dir, split, corpus=corpus)
+        raise ValueError(
+            "Finalized schema-v2 loading requires validation_level='structural' or 'full'"
+        )
+    if validation_level is not None or corpus is not None:
+        raise ValueError("Validation levels and corpus are only valid for finalized schema-v2")
+    if (dataset_dir / "manifest.json").exists():
+        raise ValueError("Manifest-bearing schema-v2 data requires explicit finalized loading")
     if split == "test":
         raise PermissionError("The sealed test split requires the explicit --final flag.")
     filename = f"{split}.jsonl"
     path = dataset_dir / filename
     expected = header.files.get(filename)
-    if expected is not None and (not path.is_file() or file_sha256(path) != expected):
+    if expected is None or not path.is_file():
         raise ValueError(f"Dataset hash mismatch for {filename}; restore the file.")
-    if expected is None:
-        raise ValueError(f"V2 dataset header is missing a file hash for {filename}")
-    return load_versioned_jsonl(path, schema_version="2.0")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Dataset hash mismatch for {filename}; restore the file.")
+    return _load_versioned_jsonl_bytes(data, path=path)
 
 
 def load_split(
@@ -1071,6 +1203,10 @@ def load_split(
     allow_unsealed_legacy: bool = False,
 ) -> list[DatasetItem]:
     """Load a split; final data requires a valid seal unless legacy mode is explicit."""
+    if _contains_v2_artifacts(dataset_dir):
+        raise ValueError(
+            "manifest/header metadata or schema-v2 artifacts prevent schema-v1 loading"
+        )
     if split == "test" and not final:
         raise PermissionError("The sealed test split requires the explicit --final flag.")
     manifest_path = dataset_dir / "manifest.json"
@@ -1092,9 +1228,12 @@ def load_split(
     filename = f"{split}.jsonl"
     path = dataset_dir / filename
     expected = header.files.get(filename)
-    if expected is None or file_sha256(path) != expected:
+    if expected is None or not path.is_file():
         raise ValueError(f"Dataset hash mismatch for {filename}; restore the sealed file.")
-    return load_jsonl(path, final=final)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Dataset hash mismatch for {filename}; restore the sealed file.")
+    return _load_v1_jsonl_bytes(data, path=path)
 
 
 def has_finalization_markers(dataset_dir: Path) -> bool:

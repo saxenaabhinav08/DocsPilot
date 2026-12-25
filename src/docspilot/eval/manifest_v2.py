@@ -1,16 +1,18 @@
-"""Internal schema-v2 finalized artifact construction and integrity verification.
+"""Schema-v2 finalized artifact construction and integrity verification.
 
-This module does not enable CLI publication or public loader dispatch. It provides the
-staged writer and verifier used by synthetic promotion tests and the later publication
-and loader stages.
+The staged writer remains internal and publication remains disabled. The strict public
+loader reuses this module's manifest, inventory, provenance, and ledger verifier.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import stat
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, TypeVar
@@ -303,6 +305,15 @@ class ManifestV2(BaseModel):
             raise ValueError("Manifest revision uses a different answerability policy")
         _validate_hash_map(self.files, "manifest files")
         return self
+
+
+@dataclass(frozen=True)
+class VerifiedFinalizedV2Artifact:
+    """Complete validated split records parsed from the bytes checked by the verifier."""
+
+    manifest: ManifestV2
+    tuning_items: tuple[DatasetItemV2, ...]
+    test_items: tuple[DatasetItemV2, ...]
 
 
 class V2PlanLike(Protocol):
@@ -664,6 +675,18 @@ def verify_staged_v2_output(
     require_full_evidence: bool = False,
 ) -> ManifestV2:
     """Verify a self-contained staged v2 artifact; optionally validate pinned corpus evidence."""
+    return verify_finalized_v2_artifact(
+        dataset_dir, corpus=corpus, require_full_evidence=require_full_evidence
+    ).manifest
+
+
+def verify_finalized_v2_artifact(
+    dataset_dir: Path,
+    *,
+    corpus: PinnedCorpus | None = None,
+    require_full_evidence: bool = False,
+) -> VerifiedFinalizedV2Artifact:
+    """Verify all final-v2 invariants and return split items from verified JSONL bytes."""
     manifest_path = dataset_dir / "manifest.json"
     raw_manifest = _strict_json_file(manifest_path, "v2 manifest")
     try:
@@ -704,8 +727,17 @@ def verify_staged_v2_output(
     ) != header.files.get("test.jsonl"):
         raise ManifestV2Error("Schema-v2 header split hashes do not match the manifest")
 
-    tuning = _read_v2_jsonl(dataset_dir / "tuning.jsonl")
-    test = _read_v2_jsonl(dataset_dir / "test.jsonl")
+    try:
+        tuning_bytes = (dataset_dir / "tuning.jsonl").read_bytes()
+        test_bytes = (dataset_dir / "test.jsonl").read_bytes()
+    except OSError as error:
+        raise ManifestV2Error(f"Cannot read schema-v2 split bytes: {error}") from error
+    if hashlib.sha256(tuning_bytes).hexdigest() != manifest.files.get(
+        "tuning.jsonl"
+    ) or hashlib.sha256(test_bytes).hexdigest() != manifest.files.get("test.jsonl"):
+        raise ManifestV2Error("Schema-v2 split bytes changed between inventory and parsing")
+    tuning = _parse_v2_jsonl_bytes(tuning_bytes, "tuning.jsonl")
+    test = _parse_v2_jsonl_bytes(test_bytes, "test.jsonl")
     if not tuning or not test:
         raise ManifestV2Error(
             "Finalized schema-v2 dataset requires nonempty tuning and test splits"
@@ -751,7 +783,7 @@ def verify_staged_v2_output(
         _validate_evidence(all_items, corpus)
     elif corpus is not None:
         _validate_corpus_against_header(corpus, header)
-    return manifest
+    return VerifiedFinalizedV2Artifact(manifest, tuple(tuning), tuple(test))
 
 
 def _validate_plan_membership(plan: V2PlanLike, state: LedgerState) -> None:
@@ -1386,22 +1418,48 @@ def _verify_exposure(manifest: ManifestV2, test_ids: set[str], state: LedgerStat
 
 def _inventory(root: Path, *, ignore_manifest: bool = False) -> dict[str, tuple[int, str]]:
     """Return a safe exact relative-path, size, and hash inventory."""
-    if not root.is_dir() or root.is_symlink():
+    try:
+        unsafe_root = _is_reparse_point(root) or not root.is_dir()
+    except OSError as error:
+        raise ManifestV2Error(f"Artifact directory is missing or unsafe: {root}") from error
+    if unsafe_root:
         raise ManifestV2Error(f"Artifact directory is missing or unsafe: {root}")
     result: dict[str, tuple[int, str]] = {}
-    for path in sorted(root.rglob("*")):
-        if path.is_symlink():
-            raise ManifestV2Error(f"Symlink is forbidden in finalized artifact: {path}")
-        if path.is_dir():
-            continue
-        if not path.is_file():
-            raise ManifestV2Error(f"Non-regular artifact is forbidden: {path}")
-        relative = path.relative_to(root).as_posix()
-        _validate_relative_name(relative)
-        if ignore_manifest and relative == "manifest.json":
-            continue
-        result[relative] = (path.stat().st_size, file_sha256(path))
+
+    def visit(directory: Path) -> None:
+        with os.scandir(directory) as entries:
+            ordered = sorted(entries, key=lambda entry: entry.name)
+        for entry in ordered:
+            path = Path(entry.path)
+            metadata = path.lstat()
+            if _is_reparse_metadata(metadata):
+                raise ManifestV2Error(f"Symlink is forbidden in finalized artifact: {path}")
+            if stat.S_ISDIR(metadata.st_mode):
+                visit(path)
+                continue
+            if not stat.S_ISREG(metadata.st_mode) or not path.is_file():
+                raise ManifestV2Error(f"Non-regular artifact is forbidden: {path}")
+            relative = path.relative_to(root).as_posix()
+            _validate_relative_name(relative)
+            if ignore_manifest and relative == "manifest.json":
+                continue
+            result[relative] = (metadata.st_size, file_sha256(path))
+
+    visit(root)
     return result
+
+
+def _is_reparse_metadata(metadata: os.stat_result) -> bool:
+    """Return whether stat metadata describes a symlink, junction, or reparse point."""
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & reparse_flag
+    )
+
+
+def _is_reparse_point(path: Path) -> bool:
+    """Return whether a path is a symlink, junction, or another reparse point."""
+    return _is_reparse_metadata(path.lstat())
 
 
 def _copy_inventory(
@@ -1497,19 +1555,28 @@ def _strict_model_file(path: Path, model: type[ModelT]) -> ModelT:
 def _read_v2_jsonl(path: Path) -> list[DatasetItemV2]:
     """Read v2 JSONL with duplicate-key rejection and per-record shape validation."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        data = path.read_bytes()
     except OSError as error:
         raise ManifestV2Error(f"Cannot read v2 split file: {path.name}") from error
+    return _parse_v2_jsonl_bytes(data, path.name)
+
+
+def _parse_v2_jsonl_bytes(data: bytes, filename: str) -> list[DatasetItemV2]:
+    """Parse v2 items from one captured and hash-checked JSONL byte sequence."""
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeDecodeError as error:
+        raise ManifestV2Error(f"Invalid UTF-8 in {filename}") from error
     result: list[DatasetItemV2] = []
     for line_number, line in enumerate(lines, start=1):
         if not line.strip():
-            raise ManifestV2Error(f"Blank JSONL record in {path.name}:{line_number}")
-        raw = _strict_json_loads(line, f"{path.name}:{line_number}")
+            raise ManifestV2Error(f"Blank JSONL record in {filename}:{line_number}")
+        raw = _strict_json_loads(line, f"{filename}:{line_number}")
         try:
             result.append(DatasetItemV2.model_validate(raw))
         except ValidationError as error:
             raise ManifestV2Error(
-                f"Invalid v2 item at {path.name}:{line_number}: {error}"
+                f"Invalid v2 item at {filename}:{line_number}: {error}"
             ) from error
     return result
 

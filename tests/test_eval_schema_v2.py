@@ -477,8 +477,8 @@ def test_c_partial_accepts_supporting_evidence_and_partial_reference() -> None:
     assert item.reference_answer == "It covers the documented case, but not every scenario."
 
 
-def test_v2_versioned_split_loads_provisional_and_refuses_final(tmp_path: Path) -> None:
-    """The header dispatches v2 record parsing, while final reads remain disabled."""
+def test_v2_versioned_split_loads_provisional_and_requires_final_manifest(tmp_path: Path) -> None:
+    """The header dispatches provisional records; final reads require a sealed artifact."""
     item_model = dataset.DatasetItemV2
     header_model = dataset.DatasetHeaderV2
     load_split_v = dataset.load_versioned_split
@@ -516,8 +516,55 @@ def test_v2_versioned_split_loads_provisional_and_refuses_final(tmp_path: Path) 
     (root / "header.json").write_text(header.model_dump_json(), encoding="utf-8")
     loaded = load_split_v(root, "tuning")
     assert len(loaded) == 1 and loaded[0].answerable is None
-    with pytest.raises(ValueError, match="Phase 2B"):
+    with pytest.raises(ValueError, match="validation_level"):
         load_split_v(root, "tuning", final=True)
+
+
+@pytest.mark.parametrize("marker", ["ledger", "conversion_provenance", "v2_manifest"])
+def test_v1_and_legacy_loader_refuse_v2_artifacts_before_loading_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    marker: str,
+) -> None:
+    """A v1 header or legacy opt-in cannot downgrade a directory with v2 artifacts."""
+    source = tmp_path / marker
+    source.mkdir()
+    item = make_v1_item()
+    dataset.write_jsonl(source / "tuning.jsonl", [item])
+    pin = CorpusPin(
+        repo="https://example.invalid/docs.git",
+        docs_path="docs",
+        base_url="https://docs.example",
+        version="fixture",
+        license="MIT",
+        commit="f" * 40,
+    )
+    header = dataset.DatasetHeader(
+        schema_version="1.0",
+        dataset_version="legacy-header",
+        corpus_version="fixture-corpus",
+        seed=1,
+        test_fraction=0.3,
+        corpora={"fastapi": pin},
+        files={"tuning.jsonl": dataset.file_sha256(source / "tuning.jsonl")},
+    )
+    (source / "header.json").write_text(header.model_dump_json(), encoding="utf-8")
+    if marker == "ledger":
+        (source / "ledger" / "events").mkdir(parents=True)
+    elif marker == "conversion_provenance":
+        (source / "conversion_provenance.json").write_text("{}", encoding="utf-8")
+    else:
+        (source / "manifest.json").write_text(
+            '{"manifest_version":"2.0","schema_version":"1.0"}', encoding="utf-8"
+        )
+
+    monkeypatch.setattr(
+        dataset,
+        "load_jsonl",
+        lambda *args, **kwargs: pytest.fail("v2 artifacts must be rejected before v1 records"),
+    )
+    with pytest.raises(ValueError, match="schema-v2 artifacts"):
+        dataset.load_split(source, "tuning", final=True, allow_unsealed_legacy=True)
 
 
 def test_v2_strict_loader_rejects_unresolved_records(tmp_path: Path) -> None:

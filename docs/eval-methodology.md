@@ -174,5 +174,11 @@ evidence verification additionally requires the locally available pinned corpus 
 every supplied source/URL and quote resolves in the indexed document inventory. Empty evidence is
 allowed where the review schema does not require a quote, including Class D evidence-based
 abstention. Test provenance remains `exposed_validation`; unavailable pilot exposure records remain
-unknown. The internal staged writer is for synthetic fixtures only: public v2 `--apply` and
-finalized-loader dispatch remain disabled pending later stages.
+unknown. The staged writer remains internal and public v2 `--apply` remains disabled pending
+Stage 3E exposure-registry integration. Read-only finalized-v2 loading is available through
+`load_finalized_v2_structural` or `load_finalized_v2_full`; callers must request an explicit
+validation level through `load_versioned_split` when dispatching finalized schema-v2 data. Both
+validate the entire artifact before returning either split. Only full validation against a local
+pinned corpus is evaluation-ready; structural validation alone must not be treated as evidence
+validated. V1 sealed bytes and explicit legacy-v1 loading remain supported, while v1 paths reject
+directories carrying schema-v2 artifacts.

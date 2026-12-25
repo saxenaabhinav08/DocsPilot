@@ -1,6 +1,6 @@
 # ADR 013: Finalized schema-v2 manifest and integrity boundary
 
-- Status: implemented internally in Stage 3C; public publication and finalized loading remain disabled.
+- Status: implemented in Stage 3C and Stage 3D; public publication remains disabled.
 
 ## Context
 
@@ -50,11 +50,29 @@ recompute hashes. Historical pilot IDs are unavailable in the current source rec
 manifest records that event as unavailable and leaves affected test membership unknown unless
 direct or section-overlap provenance can be derived.
 
-Stage 3C exposes only an internal staged writer and verifier for temporary fixtures. It does not
-enable `eval-promote --apply` or schema-v2 finalized loader dispatch. Public publication remains
-blocked until later publication and strict-loader stages establish their own contract. The
-existing platform publication behavior, including the documented residual POSIX empty-directory
-rename race, is unchanged.
+Stage 3C exposes an internal staged writer and verifier; Stage 3D adds read-only finalized-v2
+loading without enabling `eval-promote --apply`. The public loader exposes
+`load_finalized_v2_structural(dataset_dir, split) -> StructuralFinalizedV2Split` and
+`load_finalized_v2_full(dataset_dir, split, *, corpus) -> FullFinalizedV2Split`. The two result
+types are distinct so callers that require corpus evidence validation can require the full type.
+`load_versioned_split(..., final=True, validation_level=...)` is the header-dispatched interface;
+finalized v2 requires an explicit `structural` or `full` level. Full validation requires a local
+`PinnedCorpus` and never downloads or silently falls back.
+
+Both v2 interfaces validate the complete artifact, including both splits, before returning either
+one. Structural loading reuses `verify_finalized_v2_artifact` for manifest shape and seal, exact file
+inventory, copied provenance, ledger replay, current revisions, replay-derived verification,
+thresholds, section isolation, and exposure checks. Full loading additionally validates the pinned
+corpus contents and exact evidence. The verifier hashes each captured split byte sequence against
+the sealed inventory before parsing those same bytes, and returns those parsed records without
+reopening the split files. It does not mutate or repair artifacts. V1 sealed bytes and explicit
+legacy-v1 loading remain unchanged; v1 and legacy loaders reject directories marked by v2 artifacts,
+even if a header or manifest claims schema 1.0.
+
+Test provenance remains `exposed_validation`, not blind holdout. Unsigned hashes provide integrity,
+not authenticated authorship. Public `eval-promote --apply` remains blocked until Stage 3E integrates
+the owner-supplied exposure registry into publication. The existing platform publication behavior,
+including the documented residual POSIX empty-directory rename race, is unchanged.
 
 ## Alternatives
 
@@ -64,13 +82,13 @@ rename race, is unchanged.
   revision, while the content digest binds the exact cleaned files used by the evaluation index.
 - Treating hashes as signatures was rejected because no signing identity or trust infrastructure is
   in scope.
-- Enabling the public v2 apply path before the strict finalized loader exists was rejected to keep
-  publication closed until the artifact contract is independently consumable.
+- Enabling the public v2 apply path before Stage 3E exposure-registry integration was rejected to
+  keep publication closed while allowing read-only artifact validation.
 
 ## Consequences
 
 Finalized v2 structure can be verified from its copied bytes and ledger without mutable source
 directories. Full evidence validation still requires the exact local pinned corpus. Hashes provide
 integrity checks, not authentication. The large provenance copy increases artifact size but keeps
-the lineage independently inspectable. Public v2 publication and loading remain unavailable in
-this stage.
+the lineage independently inspectable. Public v2 loading is read-only; publication remains
+unavailable until Stage 3E.
