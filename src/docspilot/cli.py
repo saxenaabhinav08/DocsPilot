@@ -185,6 +185,17 @@ def main() -> None:
     retrieval_eval_parser.add_argument(
         "--retrieval-mode", choices=("hybrid", "bm25", "dense"), default="hybrid"
     )
+    sensitivity_parser = subparsers.add_parser(
+        "eval-rrf-sensitivity", help="replay and compare hierarchical RRF configurations"
+    )
+    sensitivity_parser.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=Path("evals/datasets/prepared/provisional-7cbe21ce1658-extended-v2"),
+    )
+    sensitivity_parser.add_argument(
+        "--output-dir", type=Path, default=Path("evals/reports/m4b-rrf-sensitivity")
+    )
     args = parser.parse_args()
     if args.command == "search":
         settings = get_settings()
@@ -433,6 +444,29 @@ def main() -> None:
                 indent=2,
             )
         )
+    elif args.command == "eval-rrf-sensitivity":
+        root = _repository_root()
+        dataset_dir = (
+            args.dataset_dir if args.dataset_dir.is_absolute() else root / args.dataset_dir
+        )
+        output_dir = args.output_dir if args.output_dir.is_absolute() else root / args.output_dir
+        reports = root / "evals" / "reports"
+        try:
+            from docspilot.eval.rrf_sensitivity import run_rrf_sensitivity
+
+            report = run_rrf_sensitivity(
+                dataset_dir,
+                output_dir,
+                baseline_hybrid_path=reports / "m4b-exploratory-hybrid-check" / "results.json",
+                saved_bm25_path=reports / "m4b-exploratory-bm25" / "results.json",
+                saved_dense_path=reports / "m4b-exploratory-dense" / "results.json",
+            )
+        except (FileExistsError, FileNotFoundError, RuntimeError, ValueError) as error:
+            print(f"RRF sensitivity evaluation stopped: {error}", file=sys.stderr)
+            raise SystemExit(2) from error
+        print(report["label"])
+        print(f"Saved RRF sensitivity results: {output_dir}")
+        print(json.dumps(report["baseline_replay"], sort_keys=True, indent=2))
 
 
 def _ask(query: str, sources: list[str] | None) -> None:
