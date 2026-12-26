@@ -49,6 +49,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             root / "sources.yaml",
             strategy=settings.retrieval_strategy,
             embedding_model=settings.embedding_model,
+            fusion_strategy=settings.retrieval_fusion_strategy,
             embedder_factory=embedder_factory,
             reranker=reranker,
             rewriter=BasicQueryRewriter(),

@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import cast
 
 import httpx
 
@@ -24,6 +25,7 @@ from docspilot.retrieval.components import (
     CrossEncoderReranker,
     SentenceTransformerEmbedder,
 )
+from docspilot.retrieval.fusion import FUSION_STRATEGIES, FusionStrategy
 from docspilot.retrieval.multisource import search_sources
 
 
@@ -32,7 +34,13 @@ def _repository_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _search(query: str, root: Path, sources: list[str] | None, strategy: str) -> None:
+def _search(
+    query: str,
+    root: Path,
+    sources: list[str] | None,
+    strategy: str,
+    fusion_strategy: FusionStrategy,
+) -> None:
     """Call shared retrieval and print source status before ranked results."""
     settings = get_settings()
     selected_sources = resolve_sources(
@@ -53,6 +61,7 @@ def _search(query: str, root: Path, sources: list[str] | None, strategy: str) ->
         root / "sources.yaml",
         strategy=strategy,
         embedding_model=settings.embedding_model,
+        fusion_strategy=fusion_strategy,
         sources=selected_sources,
         embedder=embedder,
         reranker=reranker,
@@ -108,6 +117,7 @@ def main() -> None:
     search_parser.add_argument("query")
     search_parser.add_argument("--source", action="append", dest="sources")
     search_parser.add_argument("--strategy", choices=STRATEGIES)
+    search_parser.add_argument("--fusion-strategy", choices=FUSION_STRATEGIES)
     ask_parser = subparsers.add_parser("ask", help="ask a grounded question over documentation")
     ask_parser.add_argument("query")
     ask_parser.add_argument("--source", action="append", dest="sources")
@@ -181,6 +191,9 @@ def main() -> None:
     retrieval_eval_parser.add_argument("--output-dir", type=Path)
     retrieval_eval_parser.add_argument("--split", choices=("tuning",), default="tuning")
     retrieval_eval_parser.add_argument("--strategy", choices=STRATEGIES, default="heading")
+    retrieval_eval_parser.add_argument("--fusion-strategy", choices=FUSION_STRATEGIES)
+    retrieval_eval_parser.add_argument("--questions-file", type=Path)
+    retrieval_eval_parser.add_argument("--compare-to", type=Path)
     retrieval_eval_parser.add_argument("--top-k", type=int, default=10)
     retrieval_eval_parser.add_argument(
         "--retrieval-mode", choices=("hybrid", "bm25", "dense"), default="hybrid"
@@ -205,6 +218,10 @@ def main() -> None:
                 _repository_root(),
                 args.sources,
                 args.strategy or settings.retrieval_strategy,
+                cast(
+                    FusionStrategy,
+                    args.fusion_strategy or settings.retrieval_fusion_strategy,
+                ),
             )
         except ValueError as error:
             parser.error(str(error))
@@ -405,6 +422,12 @@ def main() -> None:
         output_dir = args.output_dir or root / "evals" / "reports" / "m4b-exploratory"
         if not output_dir.is_absolute():
             output_dir = root / output_dir
+        questions_file = args.questions_file
+        if questions_file is not None and not questions_file.is_absolute():
+            questions_file = root / questions_file
+        comparison_results_path = args.compare_to
+        if comparison_results_path is not None and not comparison_results_path.is_absolute():
+            comparison_results_path = root / comparison_results_path
         try:
             from docspilot.eval.retrieval_eval import run_retrieval_evaluation
 
@@ -415,6 +438,9 @@ def main() -> None:
                 strategy=args.strategy,
                 top_k=args.top_k,
                 retrieval_mode=args.retrieval_mode,
+                fusion_strategy=args.fusion_strategy or get_settings().retrieval_fusion_strategy,
+                questions_file=questions_file,
+                comparison_results_path=comparison_results_path,
             )
         except (
             FileExistsError,

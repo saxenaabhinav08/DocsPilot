@@ -10,10 +10,13 @@ import subprocess
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from urllib.parse import unquote
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from docspilot.core.config import Settings
 from docspilot.core.qdrant import create_qdrant_client
@@ -34,12 +37,99 @@ from docspilot.eval.ledger import replay
 from docspilot.ingest.indexer import make_chunks
 from docspilot.ingest.models import Chunk, Document
 from docspilot.retrieval.components import BasicQueryRewriter, Embedder, SentenceTransformerEmbedder
+from docspilot.retrieval.fusion import FusionStrategy
 from docspilot.retrieval.models import RetrievalResult, ScoredChunk
 from docspilot.retrieval.multisource import MultiSourceRetrievalService
 
 REPORT_LABEL = "EXPLORATORY - NOT FINAL BENCHMARK RESULTS"
 METRIC_CUTOFFS = (1, 3, 5, 10)
 MANDATORY_EXCLUSION_ID = "9c3c8721ccc37b35b4dc"
+
+
+class EvaluationRecord(Protocol):
+    """Fields required by retrieval-only evaluation, without answerability labels."""
+
+    id: str
+    question: str
+    source: str
+    gold_evidence: list[GoldEvidence]
+
+
+class QuestionFileEntry(BaseModel):
+    """One user-supplied retrieval question and its exact page evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    library: str = Field(min_length=1)
+    question: str = Field(min_length=1)
+    page_url: str = Field(min_length=1)
+    exact_quote: str = Field(min_length=1)
+
+
+@dataclass(frozen=True)
+class FileEvaluationRecord:
+    """Validated in-memory question-file record with no fabricated labels."""
+
+    id: str
+    question: str
+    source: str
+    gold_evidence: list[GoldEvidence]
+
+
+class QuestionFileValidationError(ValueError):
+    """Raised before retrieval when any separate question-file row is invalid."""
+
+    def __init__(self, issues: list[dict[str, str]]) -> None:
+        self.issues = issues
+        details = "; ".join(f"line {item['line']}: {item['reason']}" for item in issues)
+        super().__init__(f"Question file validation failed; retrieval was not run: {details}")
+
+
+def load_question_file(path: Path, corpus: PinnedCorpus) -> list[FileEvaluationRecord]:
+    """Validate every external evidence quote against the pinned local corpus."""
+    records: list[FileEvaluationRecord] = []
+    issues: list[dict[str, str]] = []
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            entry = QuestionFileEntry.model_validate_json(line)
+        except ValidationError:
+            issues.append({"line": str(line_number), "reason": "invalid question row schema"})
+            continue
+        if entry.library not in corpus.pins:
+            issues.append({"line": str(line_number), "reason": "unknown library"})
+            continue
+        page_text = corpus.documents.get((entry.library, entry.page_url))
+        if page_text is None:
+            issues.append(
+                {"line": str(line_number), "reason": "page URL is absent from pinned corpus"}
+            )
+            continue
+        if entry.exact_quote not in page_text:
+            issues.append(
+                {"line": str(line_number), "reason": "exact quote is absent from pinned page"}
+            )
+            continue
+        evidence = GoldEvidence(
+            source=entry.library,
+            url=entry.page_url,
+            heading_path=[],
+            quote=entry.exact_quote,
+        )
+        records.append(
+            FileEvaluationRecord(
+                id=f"question-file-{line_number:06d}",
+                question=entry.question,
+                source=entry.library,
+                gold_evidence=[evidence],
+            )
+        )
+    if issues:
+        raise QuestionFileValidationError(issues)
+    if not records:
+        raise ValueError("Question file contains no valid non-empty rows")
+    return records
 
 
 def _sha256(path: Path) -> str:
@@ -114,7 +204,7 @@ def strict_evidence_match(chunk: Chunk, evidence: GoldEvidence) -> bool:
 
 
 def _matched_ranks(
-    results: list[ScoredChunk], item: DatasetItemV2, *, strict: bool
+    results: list[ScoredChunk], item: EvaluationRecord, *, strict: bool
 ) -> dict[int, int]:
     """Return each gold evidence index's first matching rank in a retrieved list."""
     match = strict_evidence_match if strict else overlaps_evidence
@@ -182,7 +272,7 @@ def _summarize_queries(
 
 
 def evaluate_queries(
-    items: list[DatasetItemV2],
+    items: Iterable[EvaluationRecord],
     search: Callable[[str, int], RetrievalResult],
     *,
     chunks_by_source: dict[str, list[Chunk]],
@@ -324,6 +414,87 @@ def _expected_chunk_ids(corpus: PinnedCorpus, strategy: str) -> dict[str, set[st
     }
 
 
+def _compare_rankings(live_queries: list[dict[str, Any]], reference_path: Path) -> dict[str, Any]:
+    """Compare live ordered top-ten IDs with either supported saved report layout."""
+    reference_report = json.loads(reference_path.read_text(encoding="utf-8"))
+    config = reference_report.get("config")
+    reference_queries = config.get("per_query") if isinstance(config, dict) else None
+    if not isinstance(reference_queries, list):
+        reference_queries = reference_report.get("per_query")
+    if not isinstance(reference_queries, list):
+        raise ValueError(f"Reference report lacks saved per-query rankings: {reference_path}")
+    if [item.get("id") for item in reference_queries] != [item["id"] for item in live_queries]:
+        raise ValueError("Reference and live query IDs or order differ")
+    for reference, live in zip(reference_queries, live_queries, strict=True):
+        if (reference.get("question"), reference.get("gold_evidence")) != (
+            live["question"],
+            live["gold_evidence"],
+        ):
+            raise ValueError(f"Reference question or evidence differs for {live['id']}")
+    ordered_matches = 0
+    unordered_matches = 0
+    changed_positions = 0
+    changed_ids: list[str] = []
+    reference_hits: set[str] = set()
+    live_hits: set[str] = set()
+    for reference, live in zip(reference_queries, live_queries, strict=True):
+        old_ids = [item["chunk_id"] for item in reference["retrieved"][:10]]
+        new_ids = [item["chunk_id"] for item in live["retrieved"][:10]]
+        if old_ids == new_ids:
+            ordered_matches += 1
+        else:
+            changed_ids.append(live["id"])
+            changed_positions += sum(old != new for old, new in zip(old_ids, new_ids, strict=False))
+        if set(old_ids) == set(new_ids):
+            unordered_matches += 1
+        if reference["metrics"]["strict"]["10"]["hit"]:
+            reference_hits.add(reference["id"])
+        if live["metrics"]["strict"]["10"]["hit"]:
+            live_hits.add(live["id"])
+    return {
+        "reference_path": str(reference_path),
+        "ordered_top10_matches": ordered_matches,
+        "unordered_top10_matches": unordered_matches,
+        "queries_with_ranked_candidate_differences": len(changed_ids),
+        "changed_top10_positions": changed_positions,
+        "ranking_difference_ids": changed_ids,
+        "strict_hit_difference_ids": sorted(reference_hits ^ live_hits),
+        "recovered_ids": sorted(live_hits - reference_hits),
+        "lost_ids": sorted(reference_hits - live_hits),
+    }
+
+
+def _source_mix(per_query: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize source allocation directly from each saved top-ten ranking."""
+    allocation: Counter[tuple[int, int]] = Counter()
+    for query in per_query:
+        hits = query["retrieved"][:10]
+        allocation[
+            (
+                sum(hit["source"] == "fastapi" for hit in hits),
+                sum(hit["source"] == "pydantic" for hit in hits),
+            )
+        ] += 1
+    count = len(per_query)
+    return {
+        "queries": count,
+        "distribution": [
+            {"fastapi": fastapi, "pydantic": pydantic, "queries": queries}
+            for (fastapi, pydantic), queries in sorted(allocation.items())
+        ],
+        "average_fastapi_chunks": (
+            sum(fastapi * queries for (fastapi, _), queries in allocation.items()) / count
+            if count
+            else 0.0
+        ),
+        "average_pydantic_chunks": (
+            sum(pydantic * queries for (_, pydantic), queries in allocation.items()) / count
+            if count
+            else 0.0
+        ),
+    }
+
+
 def _verify_index_matches_corpus(
     service: MultiSourceRetrievalService, corpus: PinnedCorpus, strategy: str
 ) -> list[dict[str, Any]]:
@@ -370,8 +541,10 @@ def _retrieval_mode_components(mode: str) -> tuple[bool, bool, bool]:
         raise ValueError(f"Unsupported retrieval mode: {mode!r}") from error
 
 
-def _retrieval_mode_metadata(mode: str, embedding_model: str) -> dict[str, Any]:
-    """Describe the actual per-source components and always-on source fusion."""
+def _retrieval_mode_metadata(
+    mode: str, embedding_model: str, fusion_strategy: FusionStrategy
+) -> dict[str, Any]:
+    """Describe component toggles and the explicitly selected cross-source strategy."""
     dense_enabled, bm25_enabled, hybrid_enabled = _retrieval_mode_components(mode)
     return {
         "retrieval_mode": mode,
@@ -380,7 +553,10 @@ def _retrieval_mode_metadata(mode: str, embedding_model: str) -> dict[str, Any]:
         "bm25_enabled": bm25_enabled,
         "hybrid_enabled": hybrid_enabled,
         "source_fusion_enabled": True,
-        "source_fusion_method": "rrf_across_sources",
+        "fusion_strategy": fusion_strategy,
+        "source_fusion_method": (
+            "one_global_rrf" if fusion_strategy == "unified_global_rrf" else "rrf_across_sources"
+        ),
     }
 
 
@@ -400,11 +576,11 @@ def _format_report(report: dict[str, Any]) -> str:
         f"- Dataset: `{report['dataset']['dataset_version']}`",
         f"- Corpus fingerprint: `{report['corpus']['content_fingerprint']}`",
         f"- Retrieval mode: `{report['retrieval_config']['retrieval_mode']}`",
+        f"- Fusion strategy: `{report['retrieval_config']['fusion_strategy']}`",
         f"- Per-source components: dense={report['retrieval_config']['dense_enabled']}, "
         f"BM25={report['retrieval_config']['bm25_enabled']}, "
         f"dense/BM25 RRF={report['retrieval_config']['hybrid_enabled']}",
-        "- Cross-source fusion: RRF enabled for all modes.",
-        f"- Eligible denominator: **{report['query_count']}** evidence-bearing tuning questions",
+        f"- Eligible denominator: **{report['query_count']}** {report['query_source']}",
         "- Primary metric: strict source/URL plus full verbatim quote inside one retrieved chunk.",
         "- Secondary metric: heuristic two-token overlap; not the primary result.",
         "",
@@ -438,6 +614,7 @@ def _format_report(report: dict[str, Any]) -> str:
             f"{values['latency_ms']['median']:.2f} | {values['latency_ms']['p95']:.2f} |"
         )
     fit = report["quote_fit"]
+    performance = report["live_performance"]
     lines.extend(
         [
             "",
@@ -453,6 +630,26 @@ def _format_report(report: dict[str, Any]) -> str:
             f"{report['startup_seconds']:.3f}",
             f"- Overall retrieval median/p95 ms: {report['overall']['latency_ms']['median']:.2f}/"
             f"{report['overall']['latency_ms']['p95']:.2f}",
+            "",
+            "## Production retrieval timing",
+            "",
+            f"- Service initialization: {performance['service_initialization_ms']:.2f} ms",
+            "- Embedding model initialization: "
+            f"{performance['embedding_model_initialization_ms']:.2f} ms",
+            f"- BM25 pool builds: {performance['bm25_pool_build_count']}; "
+            f"warm-up retrieval timings: {performance['warmup_retrieval_timings_ms']}",
+            f"- Measured end-to-end median/p95: "
+            f"{performance['end_to_end_median_ms']:.2f}/"
+            f"{performance['end_to_end_p95_ms']:.2f} ms",
+            f"- Median component timings (ms): {performance['stage_latency_ms_median']}",
+            f"- Query completion/errors: {report['query_completed']}/{report['query_errors']}",
+            "",
+            "## Source allocation at rank ten",
+            "",
+            "- Mean chunks per query: "
+            f"FastAPI {report['source_allocation_top10']['average_fastapi_chunks']:.4f}; "
+            f"Pydantic {report['source_allocation_top10']['average_pydantic_chunks']:.4f}",
+            f"- Distribution: {report['source_allocation_top10']['distribution']}",
             "",
             "## Strict misses at @10 (up to 20 saved)",
             "",
@@ -470,15 +667,35 @@ def _format_report(report: dict[str, Any]) -> str:
         )
     if not report["strict_heuristic_disagreements"]:
         lines.append("- None.")
-    lines.extend(
-        [
-            "",
-            "This is exploratory tuning-only analysis. The corpus-derived synthetic questions,",
-            "two-token secondary matcher, and unverified annotations prevent final benchmark "
-            "claims.",
-            "",
-        ]
-    )
+    lines.extend(["", "This is exploratory tuning-only analysis."])
+    if report["query_source"] == "evidence-bearing tuning questions":
+        lines.append(
+            "The corpus-derived synthetic questions may favor lexical retrieval; the two-token "
+            "secondary matcher and unverified annotations do not establish semantic answer quality."
+        )
+    else:
+        lines.append(
+            "The separate question file is not an independently verified benchmark; the "
+            "two-token secondary matcher is a lexical heuristic, not semantic validation."
+        )
+    if "ranking_comparison" in report:
+        comparison = report["ranking_comparison"]
+        lines.extend(
+            [
+                "",
+                "## Saved unified-experiment comparison",
+                "",
+                f"- Ordered ranking matches: "
+                f"{comparison['ordered_top10_matches']}/{report['query_count']}",
+                f"- Unordered ranking matches: "
+                f"{comparison['unordered_top10_matches']}/{report['query_count']}",
+                f"- Queries with ranking differences: "
+                f"{comparison['queries_with_ranked_candidate_differences']}",
+                f"- Strict-hit recovered/lost: {len(comparison['recovered_ids'])}/"
+                f"{len(comparison['lost_ids'])}",
+            ]
+        )
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -490,8 +707,11 @@ def run_retrieval_evaluation(
     strategy: str = "heading",
     top_k: int = 10,
     retrieval_mode: str = "hybrid",
+    fusion_strategy: FusionStrategy = "hierarchical_rrf",
+    questions_file: Path | None = None,
+    comparison_results_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run one local retrieval mode on a provisional schema-v2 tuning split."""
+    """Run local retrieval on a provisional tuning split or validated question file."""
     if split != "tuning":
         raise ValueError("Exploratory retrieval evaluation is tuning-only")
     dense_enabled, bm25_enabled, hybrid_enabled = _retrieval_mode_components(retrieval_mode)
@@ -512,12 +732,6 @@ def run_retrieval_evaluation(
     header = load_dataset_header(dataset_dir / "header.json")
     if not isinstance(header, DatasetHeaderV2):
         raise ValueError("Exploratory retrieval evaluation requires a schema-v2 dataset")
-    records = load_versioned_split(dataset_dir, "tuning")
-    if not isinstance(records, list) or not all(
-        isinstance(item, DatasetItemV2) for item in records
-    ):
-        raise ValueError("The provisional tuning split did not load as schema-v2 records")
-    v2_records = cast(list[DatasetItemV2], records)
     corpus = load_pinned_corpus(
         dataset_dir / "corpus-pins.yaml", root / ".data" / "eval-corpora", fetch_missing=False
     )
@@ -532,30 +746,54 @@ def run_retrieval_evaluation(
     if header_pins != loaded_pins:
         raise ValueError("Loaded corpus pins do not match the dataset header")
 
-    state = replay(dataset_dir / "ledger")
-    historical_rejected = _history_rejected_ids(dataset_dir / "review_decisions.jsonl")
-    ledger_rejected = {
-        item_id for item_id, item_state in state.items.items() if item_state.status == "rejected"
-    }
-    selected, excluded = select_evaluation_items(
-        v2_records,
-        corpus,
-        historical_rejected_ids=historical_rejected,
-        ledger_rejected_ids=ledger_rejected,
-    )
+    question_file_sha256: str | None = None
+    dataset_record_ids: set[str] = set()
+    if questions_file is not None:
+        questions_file = questions_file.resolve()
+        selected = cast(list[EvaluationRecord], load_question_file(questions_file, corpus))
+        excluded: dict[str, int] = {}
+        historical_rejected: set[str] = set()
+        ledger_rejected: set[str] = set()
+        question_file_sha256 = _sha256(questions_file)
+    else:
+        records = load_versioned_split(dataset_dir, "tuning")
+        if not isinstance(records, list) or not all(
+            isinstance(item, DatasetItemV2) for item in records
+        ):
+            raise ValueError("The provisional tuning split did not load as schema-v2 records")
+        v2_records = cast(list[DatasetItemV2], records)
+        dataset_record_ids = {item.id for item in v2_records}
+        state = replay(dataset_dir / "ledger")
+        historical_rejected = _history_rejected_ids(dataset_dir / "review_decisions.jsonl")
+        ledger_rejected = {
+            item_id
+            for item_id, item_state in state.items.items()
+            if item_state.status == "rejected"
+        }
+        selected_v2, excluded = select_evaluation_items(
+            v2_records,
+            corpus,
+            historical_rejected_ids=historical_rejected,
+            ledger_rejected_ids=ledger_rejected,
+        )
+        selected = cast(list[EvaluationRecord], selected_v2)
     if not selected:
         raise ValueError("No tuning records have usable gold evidence after exclusions")
 
     settings = Settings()
     local_settings = settings.model_copy(update={"qdrant_url": None})
+    service_started = time.perf_counter()
     client = create_qdrant_client(local_settings, root / ".data" / "qdrant")
     try:
+        embedder_started = time.perf_counter()
         embedder = _create_mode_embedder(settings.embedding_model, dense_enabled=dense_enabled)
+        embedding_model_init_seconds = time.perf_counter() - embedder_started
         service = MultiSourceRetrievalService(
             client,
             root / "sources.yaml",
             strategy=strategy,
             embedding_model=settings.embedding_model,
+            fusion_strategy=fusion_strategy,
             embedder=embedder,
             rewriter=BasicQueryRewriter(),
             dense_enabled=dense_enabled,
@@ -568,7 +806,9 @@ def run_retrieval_evaluation(
         )
         indexes = _verify_index_matches_corpus(service, corpus, strategy)
         chunks_by_source = {source: index.chunks for source, index in service.indexes.items()}
+        service_initialization_seconds = time.perf_counter() - service_started
         startup_seconds = time.perf_counter() - started
+        warmup = service.search(selected[0].question, top_k=top_k)
         measurements = evaluate_queries(
             selected,
             lambda query, limit: service.search(query, top_k=limit),
@@ -588,6 +828,8 @@ def run_retrieval_evaluation(
     except (OSError, subprocess.CalledProcessError) as error:
         raise RuntimeError(f"Cannot record repository commit: {error}") from error
     source_counts = dict(sorted(Counter(item.source for item in selected).items()))
+    measured_latencies = [float(query["latency_ms"]) for query in measurements["per_query"]]
+    warmup_timings_ms = {name: seconds * 1000 for name, seconds in warmup.timings.items()}
     report = {
         "label": REPORT_LABEL,
         "generated_at_utc": datetime.now(UTC).isoformat(),
@@ -596,16 +838,22 @@ def run_retrieval_evaluation(
             "dataset_version": header.dataset_version,
             "schema_version": header.schema_version,
             "answerability_policy_version": header.answerability_policy_version,
-            "split": split,
-            "tuning_sha256": _sha256(dataset_dir / "tuning.jsonl"),
+            "split": "separate_question_file" if questions_file is not None else split,
+            "question_file": questions_file.name if questions_file is not None else None,
+            "question_file_sha256": question_file_sha256,
+            "tuning_sha256": _sha256(dataset_dir / "tuning.jsonl")
+            if questions_file is None
+            else None,
             "header_sha256": _sha256(dataset_dir / "header.json"),
             "source_counts": source_counts,
             "excluded_counts": excluded,
             "historical_rejected_ids": len(historical_rejected),
-            "historical_rejected_ids_in_tuning": len(
-                historical_rejected & {item.id for item in records}
+            "historical_rejected_ids_in_tuning": (
+                len(historical_rejected & dataset_record_ids) if questions_file is None else 0
             ),
-            "ledger_rejected_ids_in_tuning": len(ledger_rejected & {item.id for item in records}),
+            "ledger_rejected_ids_in_tuning": (
+                len(ledger_rejected & dataset_record_ids) if questions_file is None else 0
+            ),
         },
         "corpus": {
             "corpus_version": corpus.corpus_version,
@@ -616,7 +864,7 @@ def run_retrieval_evaluation(
         },
         "retrieval_config": {
             "strategy": strategy,
-            **_retrieval_mode_metadata(retrieval_mode, settings.embedding_model),
+            **_retrieval_mode_metadata(retrieval_mode, settings.embedding_model, fusion_strategy),
             "rerank_enabled": False,
             "rewrite_enabled": False,
             "candidate_k": settings.retrieval_candidate_k,
@@ -630,7 +878,23 @@ def run_retrieval_evaluation(
             "index": indexes,
         },
         "query_count": measurements["query_count"],
+        "query_source": (
+            "separate question-file records"
+            if questions_file is not None
+            else "evidence-bearing tuning questions"
+        ),
         "startup_seconds": startup_seconds,
+        "live_performance": {
+            "service_initialization_ms": service_initialization_seconds * 1000,
+            "embedding_model_initialization_ms": embedding_model_init_seconds * 1000,
+            "warmup_retrieval_timings_ms": warmup_timings_ms,
+            "bm25_pool_build_count": service.global_bm25_build_count,
+            "bm25_pool_cache_count": len(service._global_bm25_cache),
+            "measured_query_count": len(measured_latencies),
+            "end_to_end_median_ms": statistics.median(measured_latencies),
+            "end_to_end_p95_ms": _percentile(measured_latencies, 0.95),
+            "stage_latency_ms_median": measurements["overall"]["stage_latency_ms_median"],
+        },
         "quote_fit": measurements["quote_fit"],
         "strict_misses_at_10_total": measurements["strict_misses_at_10_total"],
         "strict_misses_at_10_saved": measurements["strict_misses_at_10_saved"],
@@ -638,10 +902,27 @@ def run_retrieval_evaluation(
         "overall": measurements["overall"],
         "by_source": measurements["by_source"],
         "per_query": measurements["per_query"],
+        "query_errors": 0,
+        "query_completed": measurements["query_count"],
+        "source_allocation_top10": _source_mix(measurements["per_query"]),
     }
     output_dir.mkdir(parents=True, exist_ok=False)
-    (output_dir / "results.json").write_text(
+    results_path = output_dir / "results.json"
+    summary_path = output_dir / "summary.md"
+    _write_evaluation_report(report, results_path, summary_path)
+    if comparison_results_path is not None:
+        report["ranking_comparison"] = _compare_rankings(
+            measurements["per_query"], comparison_results_path.resolve()
+        )
+        _write_evaluation_report(report, results_path, summary_path)
+    return report
+
+
+def _write_evaluation_report(
+    report: dict[str, Any], results_path: Path, summary_path: Path
+) -> None:
+    """Persist retrieval results before optional comparison can fail."""
+    results_path.write_text(
         json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    (output_dir / "summary.md").write_text(_format_report(report), encoding="utf-8")
-    return report
+    summary_path.write_text(_format_report(report), encoding="utf-8")

@@ -8,8 +8,6 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from rank_bm25 import BM25Okapi  # type: ignore[import-untyped]
-
 from docspilot.core.config import Settings
 from docspilot.core.qdrant import create_qdrant_client
 from docspilot.eval.corpus import indexed_corpus_content_fingerprint, load_pinned_corpus
@@ -30,7 +28,11 @@ from docspilot.eval.retrieval_eval import (
 )
 from docspilot.ingest.models import Chunk
 from docspilot.retrieval.components import BasicQueryRewriter, SentenceTransformerEmbedder
-from docspilot.retrieval.engine import tokenize
+from docspilot.retrieval.fusion import (
+    global_bm25_rankings,
+    merge_dense_by_cosine,
+    rrf_merge,
+)
 from docspilot.retrieval.models import RetrievalResult, ScoredChunk
 from docspilot.retrieval.multisource import MultiSourceRetrievalService
 
@@ -40,34 +42,6 @@ CROSS_SOURCE_RRF_K = 60
 TOP_K = 10
 MAX_COMPONENT_DEPTH = max(DEPTHS)
 ComponentRankings = dict[str, dict[str, dict[str, list[ScoredChunk]]]]
-
-
-def rrf_merge(
-    ranked_lists: list[list[ScoredChunk]], *, k: int, limit: int | None = None
-) -> list[ScoredChunk]:
-    """Merge ordered lists using one-based reciprocal ranks and stable tie order."""
-    if k <= 0:
-        raise ValueError("RRF constant must be positive")
-    fused_scores: dict[str, float] = {}
-    chunks: dict[str, Chunk] = {}
-    stage_scores: dict[str, dict[str, float]] = {}
-    for ranked in ranked_lists:
-        for rank, scored in enumerate(ranked, start=1):
-            chunk_id = scored.chunk.id
-            fused_scores[chunk_id] = fused_scores.get(chunk_id, 0.0) + 1.0 / (k + rank)
-            chunks[chunk_id] = scored.chunk
-            stage_scores.setdefault(chunk_id, {}).update(scored.stage_scores)
-    ordered_ids = sorted(fused_scores, key=fused_scores.__getitem__, reverse=True)
-    if limit is not None:
-        ordered_ids = ordered_ids[:limit]
-    return [
-        ScoredChunk(
-            chunks[chunk_id],
-            fused_scores[chunk_id],
-            {**stage_scores[chunk_id], "rrf": fused_scores[chunk_id]},
-        )
-        for chunk_id in ordered_ids
-    ]
 
 
 def hierarchical_replay(
@@ -100,12 +74,8 @@ def raw_global_dense_replay(
     top_k: int = TOP_K,
 ) -> list[ScoredChunk]:
     """Pool dense candidates across sources by their raw cosine scores."""
-    dense = [
-        scored
-        for source in source_order
-        for scored in components[source]["dense"][:candidate_depth]
-    ]
-    return sorted(dense, key=lambda item: item.score, reverse=True)[:top_k]
+    dense = {source: components[source]["dense"][:candidate_depth] for source in source_order}
+    return merge_dense_by_cosine(dense, depth=top_k)
 
 
 def raw_global_then_rrf_replay(
@@ -128,31 +98,6 @@ def raw_global_then_rrf_replay(
         reverse=True,
     )
     return rrf_merge([global_dense, global_bm25], k=rrf_k, limit=top_k)
-
-
-def global_bm25_rankings(
-    chunks: list[Chunk], queries: list[str], *, depth: int
-) -> dict[str, list[ScoredChunk]]:
-    """Build one shared BM25 index over all chunks and rank every query globally."""
-    if depth < 1:
-        raise ValueError("Global BM25 candidate depth must be positive")
-    if not chunks:
-        raise ValueError("Global BM25 corpus cannot be empty")
-    ordered_chunks = sorted(chunks, key=lambda chunk: (chunk.source, chunk.id))
-    bm25 = BM25Okapi([tokenize(chunk.text) for chunk in ordered_chunks])
-    rankings: dict[str, list[ScoredChunk]] = {}
-    for query in queries:
-        scores = bm25.get_scores(tokenize(query))
-        order = sorted(range(len(ordered_chunks)), key=lambda index: scores[index], reverse=True)
-        rankings[query] = [
-            ScoredChunk(
-                ordered_chunks[index],
-                float(scores[index]),
-                {"bm25_global": float(scores[index])},
-            )
-            for index in order[:depth]
-        ]
-    return rankings
 
 
 def global_rank_fusion(

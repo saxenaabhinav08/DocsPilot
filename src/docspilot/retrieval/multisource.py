@@ -12,6 +12,13 @@ from docspilot.ingest.models import Chunk
 from docspilot.retrieval.collections import collection_name, configured_sources, resolve_sources
 from docspilot.retrieval.components import Embedder, QueryRewriter, Reranker
 from docspilot.retrieval.engine import tokenize
+from docspilot.retrieval.fusion import (
+    FUSION_STRATEGIES,
+    FusionStrategy,
+    SharedBM25Pool,
+    merge_dense_by_cosine,
+    rrf_merge,
+)
 from docspilot.retrieval.models import RetrievalResult, ScoredChunk
 
 
@@ -40,6 +47,14 @@ def _vector_dimension(client: QdrantClient, collection: str) -> int:
     raise ValueError(
         f"Collection {collection!r} has an unsupported vector configuration; reindex it."
     )
+
+
+def _vector_distance(client: QdrantClient, collection: str) -> models.Distance:
+    """Return the unnamed vector's Qdrant distance function."""
+    vectors = client.get_collection(collection).config.params.vectors
+    if isinstance(vectors, models.VectorParams):
+        return vectors.distance
+    raise ValueError(f"Collection {collection!r} does not use the default unnamed vector")
 
 
 def _load_collection(
@@ -84,6 +99,7 @@ class MultiSourceRetrievalService:
         *,
         strategy: str,
         embedding_model: str,
+        fusion_strategy: FusionStrategy = "hierarchical_rrf",
         embedder: Embedder | None = None,
         embedder_factory: Callable[[], Embedder] | None = None,
         reranker: Reranker | None = None,
@@ -103,9 +119,24 @@ class MultiSourceRetrievalService:
             raise ValueError("Dense retrieval requires an embedder or embedder factory")
         if rerank_enabled and reranker is None:
             raise ValueError("Reranking is enabled but no reranker was provided")
+        if fusion_strategy not in FUSION_STRATEGIES:
+            raise ValueError(
+                f"Unsupported fusion strategy {fusion_strategy!r}; expected one of "
+                f"{', '.join(FUSION_STRATEGIES)}"
+            )
+        if (
+            fusion_strategy == "unified_global_rrf"
+            and dense_enabled
+            and bm25_enabled
+            and not hybrid_enabled
+        ):
+            raise ValueError(
+                "unified_global_rrf with both dense and BM25 requires hybrid retrieval enabled"
+            )
         self.client = client
         self.sources_file = sources_file
         self.strategy = strategy
+        self.fusion_strategy = fusion_strategy
         self.embedding_model = embedding_model
         self.reranker = reranker
         self.rewriter = rewriter
@@ -121,6 +152,7 @@ class MultiSourceRetrievalService:
         self.skipped_sources: dict[str, str] = {}
         self.indexes: dict[str, _SourceIndex] = {}
         dimensions: dict[str, int] = {}
+        distances: dict[str, models.Distance] = {}
 
         for source in configured_sources(sources_file):
             collection = collection_name(source, strategy, sources_file)
@@ -139,8 +171,13 @@ class MultiSourceRetrievalService:
                     f"STRATEGY={strategy}."
                 )
             dimensions[source] = _vector_dimension(client, collection)
+            distances[source] = _vector_distance(client, collection)
             corpus_tokens = [tokenize(chunk.text) for chunk in chunks]
-            bm25 = BM25Okapi(corpus_tokens) if bm25_enabled else None
+            bm25 = (
+                BM25Okapi(corpus_tokens)
+                if bm25_enabled and fusion_strategy == "hierarchical_rrf"
+                else None
+            )
             self.indexes[source] = _SourceIndex(
                 source,
                 collection,
@@ -157,6 +194,9 @@ class MultiSourceRetrievalService:
                 f"make ingest SOURCE=<name> STRATEGY={strategy}."
             )
         self.dimensions = dimensions
+        self.distances = distances
+        self._global_bm25_cache: dict[tuple[str, ...], SharedBM25Pool] = {}
+        self.global_bm25_build_count = 0
         if dense_enabled and self.indexes and self.embedder is not None:
             self._validate_embedder_dimension(self.embedder)
 
@@ -208,9 +248,33 @@ class MultiSourceRetrievalService:
 
         query_vector: list[float] | None = None
         if self.dense_enabled and available:
+            if self.fusion_strategy == "unified_global_rrf":
+                incompatible = {
+                    index.source: self.distances[index.source]
+                    for index in available
+                    if self.distances[index.source] != models.Distance.COSINE
+                }
+                if incompatible:
+                    details = ", ".join(
+                        f"{source}={distance.value}" for source, distance in incompatible.items()
+                    )
+                    raise ValueError(
+                        "unified_global_rrf requires cosine vector collections; found " + details
+                    )
             started = time.perf_counter()
             query_vector = self._get_embedder().encode([rewritten_query])[0]
             timings["query_embedding"] = time.perf_counter() - started
+
+        if self.fusion_strategy == "unified_global_rrf":
+            return self._search_unified(
+                query,
+                rewritten_query,
+                query_vector,
+                available,
+                skipped,
+                timings,
+                top_k=top_k,
+            )
 
         candidate_limit = max(top_k, self.candidate_k)
         per_source: list[list[ScoredChunk]] = []
@@ -312,6 +376,104 @@ class MultiSourceRetrievalService:
             skipped_sources=skipped,
         )
 
+    def _search_unified(
+        self,
+        query: str,
+        rewritten_query: str,
+        query_vector: list[float] | None,
+        available: list[_SourceIndex],
+        skipped: dict[str, str],
+        timings: dict[str, float],
+        *,
+        top_k: int,
+    ) -> RetrievalResult:
+        """Run global dense/BM25 ranking and at most one RRF fusion operation."""
+        candidate_limit = max(top_k, self.candidate_k)
+        source_counts = {index.source: len(index.chunks) for index in available}
+        dense_by_source: dict[str, list[ScoredChunk]] = {}
+        if self.dense_enabled and available:
+            if query_vector is None:
+                raise ValueError("Dense retrieval did not produce a query vector")
+            for index in available:
+                started = time.perf_counter()
+                response = self.client.query_points(
+                    collection_name=index.collection,
+                    query=query_vector,
+                    limit=candidate_limit,
+                    with_payload=False,
+                    with_vectors=False,
+                )
+                dense_by_source[index.source] = [
+                    ScoredChunk(
+                        index.chunks_by_id[str(point.id)],
+                        float(point.score),
+                        {"dense": float(point.score)},
+                    )
+                    for point in response.points
+                    if str(point.id) in index.chunks_by_id
+                ]
+                timings["dense"] = timings.get("dense", 0.0) + time.perf_counter() - started
+
+        global_dense = (
+            merge_dense_by_cosine(dense_by_source, depth=candidate_limit)
+            if self.dense_enabled
+            else []
+        )
+        global_bm25: list[ScoredChunk] = []
+        if self.bm25_enabled and available:
+            source_key = tuple(index.source for index in available)
+            pool = self._global_bm25_cache.get(source_key)
+            if pool is None:
+                started = time.perf_counter()
+                pool = SharedBM25Pool.build(
+                    [chunk for index in available for chunk in index.chunks]
+                )
+                timings["bm25_index_build"] = time.perf_counter() - started
+                self._global_bm25_cache[source_key] = pool
+                self.global_bm25_build_count += 1
+            started = time.perf_counter()
+            global_bm25 = pool.rank(rewritten_query, depth=candidate_limit)
+            timings["bm25"] = time.perf_counter() - started
+
+        started = time.perf_counter()
+        if self.dense_enabled and self.bm25_enabled and self.hybrid_enabled:
+            ranked_chunks = rrf_merge([global_dense, global_bm25], k=self.rrf_k)
+        elif self.dense_enabled:
+            ranked_chunks = global_dense
+        elif self.bm25_enabled:
+            ranked_chunks = global_bm25
+        else:
+            raise ValueError("Unified retrieval has no enabled ranking component")
+        timings["fusion"] = time.perf_counter() - started
+
+        if self.rerank_enabled and ranked_chunks:
+            if self.reranker is None:
+                raise ValueError("Reranking is enabled but no reranker was provided")
+            started = time.perf_counter()
+            scores = self.reranker.score(
+                rewritten_query, [item.chunk.text for item in ranked_chunks]
+            )
+            if len(scores) != len(ranked_chunks):
+                raise ValueError("Reranker returned a different number of scores than documents")
+            ranked_chunks = [
+                ScoredChunk(item.chunk, float(score), {**item.stage_scores, "rerank": float(score)})
+                for item, score in zip(ranked_chunks, scores, strict=True)
+            ]
+            ranked_chunks.sort(key=lambda item: item.score, reverse=True)
+            timings["rerank"] = time.perf_counter() - started
+
+        timings["retrieve"] = sum(
+            duration for stage, duration in timings.items() if stage != "retrieve"
+        )
+        return RetrievalResult(
+            query=query,
+            rewritten_query=rewritten_query,
+            chunks=ranked_chunks[:top_k],
+            timings=timings,
+            source_counts=source_counts,
+            skipped_sources=skipped,
+        )
+
 
 def search_sources(
     client: QdrantClient,
@@ -320,6 +482,7 @@ def search_sources(
     *,
     strategy: str,
     embedding_model: str,
+    fusion_strategy: FusionStrategy = "hierarchical_rrf",
     sources: Sequence[str] | None = None,
     embedder: Embedder | None = None,
     reranker: Reranker | None = None,
@@ -339,6 +502,7 @@ def search_sources(
         sources_file,
         strategy=strategy,
         embedding_model=embedding_model,
+        fusion_strategy=fusion_strategy,
         embedder=embedder,
         reranker=reranker,
         rewriter=rewriter,

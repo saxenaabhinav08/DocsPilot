@@ -32,6 +32,7 @@ class FakeQdrant:
     def __init__(self, indexed_sources: tuple[str, ...] = ("fastapi", "pydantic")) -> None:
         self.sources_file = Path("sources.yaml")
         self.dimensions: dict[str, int] = {}
+        self.distances: dict[str, models.Distance] = {}
         self.named_vectors: set[str] = set()
         self.points = {
             collection_name(source, "heading", self.sources_file): [self._point(source)]
@@ -77,7 +78,8 @@ class FakeQdrant:
             {"dense": models.VectorParams(size=1, distance=models.Distance.COSINE)}
             if collection in self.named_vectors
             else models.VectorParams(
-                size=self.dimensions.get(collection, 1), distance=models.Distance.COSINE
+                size=self.dimensions.get(collection, 1),
+                distance=self.distances.get(collection, models.Distance.COSINE),
             )
         )
         return SimpleNamespace(config=SimpleNamespace(params=SimpleNamespace(vectors=vectors)))
@@ -191,6 +193,42 @@ def test_cli_source_option_returns_only_requested_source(
     assert "source=pydantic" not in output
 
 
+def test_cli_passes_explicit_fusion_strategy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sources_file = write_sources(tmp_path)
+    captured: dict[str, object] = {}
+
+    def search(*_args: object, **kwargs: object) -> SimpleNamespace:
+        captured.update(kwargs)
+        return SimpleNamespace(
+            source_counts={"fastapi": 1}, skipped_sources={}, chunks=[], timings={}
+        )
+
+    monkeypatch.setattr(cli, "get_settings", lambda: settings())
+    monkeypatch.setattr(cli, "_repository_root", lambda: tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    monkeypatch.setattr(cli, "create_qdrant_client", lambda *_: client)
+    monkeypatch.setattr(cli, "SentenceTransformerEmbedder", lambda *_: FixtureEmbedder())
+    monkeypatch.setattr(cli, "search_sources", search)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "docspilot",
+            "search",
+            "fixture question",
+            "--fusion-strategy",
+            "unified_global_rrf",
+        ],
+    )
+
+    cli.main()
+
+    assert captured["fusion_strategy"] == "unified_global_rrf"
+
+
 @pytest.mark.parametrize("mode", ["dense", "bm25", "hybrid"])
 def test_dense_bm25_and_hybrid_search_across_sources(mode: str, tmp_path: Path) -> None:
     """Each retrieval mode searches both configured collections."""
@@ -211,6 +249,149 @@ def test_dense_bm25_and_hybrid_search_across_sources(mode: str, tmp_path: Path) 
     )
 
     assert {item.chunk.source for item in result.chunks} == {"fastapi", "pydantic"}
+
+
+def test_unified_global_rrf_builds_one_cached_shared_pool_and_one_fusion_per_query(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Unified hybrid uses one shared BM25 build and one global RRF for each query."""
+    from docspilot.retrieval import fusion
+
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    original_bm25 = fusion.BM25Okapi
+    built_corpora: list[list[list[str]]] = []
+
+    class CountingBM25(original_bm25):
+        def __init__(self, corpus: list[list[str]]) -> None:
+            built_corpora.append(corpus)
+            super().__init__(corpus)
+
+    original_rrf = multisource.rrf_merge
+    fused_lists: list[int] = []
+
+    def counted_rrf(ranked_lists: object, *, k: int, limit: int | None = None):
+        fused_lists.append(len(ranked_lists))  # type: ignore[arg-type]
+        return original_rrf(ranked_lists, k=k, limit=limit)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(fusion, "BM25Okapi", CountingBM25)
+    monkeypatch.setattr(multisource, "rrf_merge", counted_rrf)
+    service = MultiSourceRetrievalService(
+        client,
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        fusion_strategy="unified_global_rrf",
+        embedder=FixtureEmbedder(),
+        candidate_k=20,
+    )
+
+    first = service.search("validation", top_k=2)
+    second = service.search("dependency", top_k=2)
+
+    assert len(built_corpora) == 1
+    assert len(built_corpora[0]) == 2
+    assert service.global_bm25_build_count == 1
+    assert len(service._global_bm25_cache) == 1
+    assert fused_lists == [2, 2]
+    assert first.chunks and second.chunks
+    assert all(item.chunk.url.startswith("https://docs/") for item in first.chunks)
+    assert {
+        (item.chunk.source, item.chunk.version, item.chunk.license, item.chunk.content_hash)
+        for item in first.chunks
+    } == {("fastapi", "1", "MIT", "fastapi-hash"), ("pydantic", "2", "MIT", "pydantic-hash")}
+    assert "source_fusion" not in first.timings
+
+
+@pytest.mark.parametrize("source", ["fastapi", "pydantic"])
+def test_unified_global_rrf_source_filter_limits_dense_and_sparse_chunks(
+    source: str, tmp_path: Path
+) -> None:
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    service = MultiSourceRetrievalService(
+        client,
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        fusion_strategy="unified_global_rrf",
+        embedder=FixtureEmbedder(),
+        candidate_k=20,
+    )
+
+    result = service.search("validation", sources=(source,), top_k=5)
+
+    assert result.source_counts == {source: 1}
+    assert {item.chunk.source for item in result.chunks} == {source}
+    assert tuple(service._global_bm25_cache) == ((source,),)
+
+
+def test_unified_global_rrf_rejects_non_cosine_dense_score_spaces(tmp_path: Path) -> None:
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    client.distances[collection_name("pydantic", "heading", sources_file)] = models.Distance.DOT
+    service = MultiSourceRetrievalService(
+        client,
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        fusion_strategy="unified_global_rrf",
+        embedder=FixtureEmbedder(),
+    )
+
+    with pytest.raises(ValueError, match="requires cosine"):
+        service.search("validation", top_k=5)
+
+
+def test_unified_global_rrf_rejects_both_components_without_hybrid_fusion(
+    tmp_path: Path,
+) -> None:
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+
+    with pytest.raises(ValueError, match="requires hybrid retrieval enabled"):
+        MultiSourceRetrievalService(
+            client,
+            sources_file,
+            strategy="heading",
+            embedding_model=EMBEDDING_MODEL,
+            fusion_strategy="unified_global_rrf",
+            embedder=FixtureEmbedder(),
+            hybrid_enabled=False,
+        )
+
+
+@pytest.mark.parametrize("collection_state", ["missing", "empty"])
+def test_unified_global_rrf_reports_unavailable_sources_without_fallback(
+    collection_state: str, tmp_path: Path
+) -> None:
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant(indexed_sources=("fastapi",))
+    client.sources_file = sources_file
+    if collection_state == "empty":
+        client.points[collection_name("pydantic", "heading", sources_file)] = []
+    service = MultiSourceRetrievalService(
+        client,
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        fusion_strategy="unified_global_rrf",
+        embedder=FixtureEmbedder(),
+    )
+
+    result = service.search("validation", top_k=5)
+
+    assert result.source_counts == {"fastapi": 1}
+    assert "pydantic" in result.skipped_sources
+    assert {item.chunk.source for item in result.chunks} == {"fastapi"}
+
+
+def test_global_fusion_setting_defaults_to_hierarchical_rrf() -> None:
+    assert Settings().retrieval_fusion_strategy == "hierarchical_rrf"
 
 
 def test_missing_and_empty_collections_are_reported_and_skipped(
@@ -526,6 +707,7 @@ def settings() -> SimpleNamespace:
     return SimpleNamespace(
         embedding_model=EMBEDDING_MODEL,
         reranker_model="fixture-reranker",
+        retrieval_fusion_strategy="hierarchical_rrf",
         retrieval_strategy="heading",
         retrieval_dense_enabled=True,
         retrieval_bm25_enabled=True,

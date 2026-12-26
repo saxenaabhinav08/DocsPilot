@@ -180,7 +180,7 @@ def test_global_bm25_builds_one_shared_corpus_for_both_sources(monkeypatch) -> N
             assert query_tokens == ["lookup"]
             return [0.1, 0.8]
 
-    monkeypatch.setattr("docspilot.eval.rrf_sensitivity.BM25Okapi", FixtureBM25)
+    monkeypatch.setattr("docspilot.retrieval.fusion.BM25Okapi", FixtureBM25)
     chunks = [
         _scored("p1", "pydantic", 1.0).chunk,
         _scored("f1", "fastapi", 1.0).chunk,
