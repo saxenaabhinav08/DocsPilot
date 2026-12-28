@@ -226,3 +226,18 @@ validate the entire artifact before returning either split. Only full validation
 pinned corpus is evaluation-ready; structural validation alone must not be treated as evidence
 validated. V1 sealed bytes and explicit legacy-v1 loading remain supported, while v1 paths reject
 directories carrying schema-v2 artifacts.
+
+## Synthetic generation infrastructure (M4C.1)
+
+Run `uv run docspilot eval-generation --synthetic-only` for controlled cases A–M. The runner
+passes fixture responses and controlled exceptions through the existing `answer_events` and
+grounding/citation validation path using an in-memory cache double. It constructs no HTTP
+provider, retrieval client, embedding model, or evaluation dataset. Provider and finalized modes
+are refused. The report records mechanical response/citation outcomes separately from optional
+semantic expectation labels supplied by the synthetic fixtures; no semantic judge or similarity
+heuristic is used. Fixture labels describe test expectations, not model quality. Reports are
+written to a new `evals/reports/m4c1-synthetic-generation/` directory and are never overwritten.
+
+This report evaluates generation evaluation infrastructure using controlled synthetic responses.
+It does not measure the answer quality, hallucination rate or faithfulness of an actual language
+model.

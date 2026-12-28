@@ -209,6 +209,15 @@ def main() -> None:
     sensitivity_parser.add_argument(
         "--output-dir", type=Path, default=Path("evals/reports/m4b-rrf-sensitivity")
     )
+    generation_eval_parser = subparsers.add_parser(
+        "eval-generation", help="evaluate generation infrastructure with synthetic responses only"
+    )
+    generation_eval_parser.add_argument("--synthetic-only", action="store_true")
+    generation_eval_parser.add_argument("--provider", help="unsupported in M4C.1")
+    generation_eval_parser.add_argument("--final", action="store_true", help="unsupported in M4C.1")
+    generation_eval_parser.add_argument(
+        "--output-dir", type=Path, default=Path("evals/reports/m4c1-synthetic-generation")
+    )
     args = parser.parse_args()
     if args.command == "search":
         settings = get_settings()
@@ -493,6 +502,24 @@ def main() -> None:
         print(report["label"])
         print(f"Saved RRF sensitivity results: {output_dir}")
         print(json.dumps(report["baseline_replay"], sort_keys=True, indent=2))
+    elif args.command == "eval-generation":
+        if not args.synthetic_only or args.provider is not None or args.final:
+            parser.error(
+                "M4C.1 supports only --synthetic-only; "
+                "real-provider and finalized modes are refused"
+            )
+        root = _repository_root()
+        output_dir = args.output_dir if args.output_dir.is_absolute() else root / args.output_dir
+        try:
+            from docspilot.eval.generation_eval import run_synthetic_evaluation
+
+            report = run_synthetic_evaluation(output_dir)
+        except (FileExistsError, RuntimeError, ValueError) as error:
+            print(f"Generation evaluation stopped: {error}", file=sys.stderr)
+            raise SystemExit(2) from error
+        print("SYNTHETIC-ONLY GENERATION EVALUATION")
+        print(f"Saved generation results: {output_dir}")
+        print(json.dumps(report["metrics"], sort_keys=True, indent=2))
 
 
 def _ask(query: str, sources: list[str] | None) -> None:
