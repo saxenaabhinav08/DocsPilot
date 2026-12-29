@@ -153,6 +153,43 @@ def test_default_search_returns_both_sources_and_all_provenance(tmp_path: Path) 
     ) == ("https://docs/pydantic/topic", ("Pydantic Topic",), "2", "MIT")
 
 
+def test_search_sources_defaults_to_unified_and_accepts_hierarchical_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sources_file = write_sources(tmp_path)
+    captured: list[str] = []
+
+    class CapturingService:
+        def __init__(self, *_args: object, **kwargs: object) -> None:
+            captured.append(str(kwargs["fusion_strategy"]))
+
+        def search(self, query: str, *, sources: object, top_k: int) -> SimpleNamespace:
+            del sources, top_k
+            return SimpleNamespace(
+                query=query,
+                rewritten_query=query,
+                chunks=[],
+                timings={},
+                source_counts={},
+                skipped_sources={},
+            )
+
+    monkeypatch.setattr(multisource, "MultiSourceRetrievalService", CapturingService)
+    client = FakeQdrant()
+
+    search_sources(client, "question", sources_file, strategy="heading", embedding_model="fixture")
+    search_sources(
+        client,
+        "question",
+        sources_file,
+        strategy="heading",
+        embedding_model="fixture",
+        fusion_strategy="hierarchical_rrf",
+    )
+
+    assert captured == ["unified_global_rrf", "hierarchical_rrf"]
+
+
 def test_source_filter_only_returns_requested_source(tmp_path: Path) -> None:
     """The source selection argument narrows results to the requested corpus."""
     sources_file = write_sources(tmp_path)
@@ -223,6 +260,32 @@ def test_cli_passes_explicit_fusion_strategy(
             "unified_global_rrf",
         ],
     )
+
+    cli.main()
+
+    assert captured["fusion_strategy"] == "unified_global_rrf"
+
+
+def test_cli_uses_unified_default_fusion_strategy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sources_file = write_sources(tmp_path)
+    captured: dict[str, object] = {}
+
+    def search(*_args: object, **kwargs: object) -> SimpleNamespace:
+        captured.update(kwargs)
+        return SimpleNamespace(
+            source_counts={"fastapi": 1}, skipped_sources={}, chunks=[], timings={}
+        )
+
+    client = FakeQdrant()
+    client.sources_file = sources_file
+    monkeypatch.setattr(cli, "get_settings", lambda: settings())
+    monkeypatch.setattr(cli, "_repository_root", lambda: tmp_path)
+    monkeypatch.setattr(cli, "create_qdrant_client", lambda *_: client)
+    monkeypatch.setattr(cli, "SentenceTransformerEmbedder", lambda *_: FixtureEmbedder())
+    monkeypatch.setattr(cli, "search_sources", search)
+    monkeypatch.setattr(sys, "argv", ["docspilot", "search", "fixture question"])
 
     cli.main()
 
@@ -390,8 +453,35 @@ def test_unified_global_rrf_reports_unavailable_sources_without_fallback(
     assert {item.chunk.source for item in result.chunks} == {"fastapi"}
 
 
-def test_global_fusion_setting_defaults_to_hierarchical_rrf() -> None:
-    assert Settings().retrieval_fusion_strategy == "hierarchical_rrf"
+def test_global_fusion_setting_defaults_to_unified_global_rrf() -> None:
+    assert Settings(_env_file=None).retrieval_fusion_strategy == "unified_global_rrf"
+
+
+def test_retrieval_service_default_is_unified_and_hierarchical_is_selectable(
+    tmp_path: Path,
+) -> None:
+    sources_file = write_sources(tmp_path)
+    client = FakeQdrant()
+    client.sources_file = sources_file
+
+    default_service = MultiSourceRetrievalService(
+        client,
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        embedder=FixtureEmbedder(),
+    )
+    hierarchical_service = MultiSourceRetrievalService(
+        client,
+        sources_file,
+        strategy="heading",
+        embedding_model=EMBEDDING_MODEL,
+        fusion_strategy="hierarchical_rrf",
+        embedder=FixtureEmbedder(),
+    )
+
+    assert default_service.fusion_strategy == "unified_global_rrf"
+    assert hierarchical_service.fusion_strategy == "hierarchical_rrf"
 
 
 def test_missing_and_empty_collections_are_reported_and_skipped(
@@ -588,6 +678,7 @@ def test_bm25_is_built_once_per_service_and_reused(
         sources_file,
         strategy="heading",
         embedding_model=EMBEDDING_MODEL,
+        fusion_strategy="hierarchical_rrf",
         embedder=FixtureEmbedder(),
     )
 
@@ -707,7 +798,7 @@ def settings() -> SimpleNamespace:
     return SimpleNamespace(
         embedding_model=EMBEDDING_MODEL,
         reranker_model="fixture-reranker",
-        retrieval_fusion_strategy="hierarchical_rrf",
+        retrieval_fusion_strategy="unified_global_rrf",
         retrieval_strategy="heading",
         retrieval_dense_enabled=True,
         retrieval_bm25_enabled=True,

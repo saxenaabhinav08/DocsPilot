@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     reranker_model: str = "BAAI/bge-reranker-base"
     retrieval_fusion_strategy: Literal["hierarchical_rrf", "unified_global_rrf"] = (
-        "hierarchical_rrf"
+        "unified_global_rrf"
     )
     retrieval_strategy: str = "heading"
     retrieval_dense_enabled: bool = True

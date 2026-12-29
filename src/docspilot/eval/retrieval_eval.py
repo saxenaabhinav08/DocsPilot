@@ -730,7 +730,7 @@ def run_retrieval_evaluation(
     strategy: str = "heading",
     top_k: int = 10,
     retrieval_mode: str = "hybrid",
-    fusion_strategy: FusionStrategy = "hierarchical_rrf",
+    fusion_strategy: FusionStrategy = "unified_global_rrf",
     questions_file: Path | None = None,
     comparison_results_path: Path | None = None,
 ) -> dict[str, Any]:

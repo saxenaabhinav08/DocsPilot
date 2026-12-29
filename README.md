@@ -8,6 +8,12 @@ Search all configured sources with `docspilot search "How do I declare a respons
 
 Qdrant mode is shared by ingestion and retrieval: when `DOCSPILOT_QDRANT_URL` is set, both use that server; when unset, both use embedded storage at `.data/qdrant`. The example environment selects server mode. Embedded Qdrant holds an exclusive file lock, so stop the DocsPilot server before running ingestion against the same embedded path. Retrieval loads BM25 indexes once at API startup and queries the dense vectors already stored in Qdrant.
 
+## Retrieval Results
+
+Strict evidence Hit@10 was 81/147 (55.1%) with Hierarchical RRF and 100/147 (68.0%) with Unified Global RRF on the tuning pool. On the separate 30-question diagnostic, results were 25/30 and 27/30; Unified recovered two questions and lost none. Median retrieval latency in the saved 147-question live runs was 62.2 ms for Hierarchical and 67.9 ms for Unified. These figures come from locally generated, untracked results at `evals/reports/m4b-exploratory/results.json`, `evals/reports/m4b-unified-global-live/results.json`, and the two strategy `results.json` files under `evals/reports/m4b-fresh-questions-02/`. The 147-question reports were generated at commits `423ac88` and `2cb3e65`; the 30-question reports were generated at `26a4065`. Latencies came from separate runs and are descriptive, not a controlled comparison.
+
+These are exploratory evidence-retrieval measurements, not answer-correctness results. Unified Global RRF was selected using the 147-question pool. The 30 new questions were written by the project owner, who also selected their evidence; they are documentation-informed and not independently verified.
+
 ## Grounded answers
 
 Start the API with `uv run uvicorn docspilot.api.app:app --reload`, then use

@@ -178,8 +178,8 @@ are not final benchmark claims and do not use provisional Class D annotations as
 The `--retrieval-mode` option compares `hybrid` (the default), `bm25`, and `dense` using the
 existing service toggles. BM25-only does not construct or query the dense embedder; dense-only
 does not build or query the BM25 index. Fusion is separately selected with
-`DOCSPILOT_RETRIEVAL_FUSION_STRATEGY=hierarchical_rrf|unified_global_rrf`; the default remains
-`hierarchical_rrf`. `docspilot search` and `eval-retrieval` accept `--fusion-strategy` to override
+`DOCSPILOT_RETRIEVAL_FUSION_STRATEGY=unified_global_rrf|hierarchical_rrf`; the default is
+`unified_global_rrf`. `docspilot search` and `eval-retrieval` accept `--fusion-strategy` to override
 the setting for one command. Hierarchical retrieval fuses dense and BM25 within each source, then
 fuses source rankings. Unified global hybrid retrieval builds one cached BM25 pool over selected
 source chunks (shared IDF and average document length), merges dense candidates by cosine, and
@@ -202,8 +202,9 @@ strict recall@10 0.6565, strict MRR@10 0.4237, and page Hit@10 132/147 in
 `evals/reports/m4b-unified-global-rrf/`. This same-pool comparison is optimization-biased: the
 questions were generated from the same documentation corpus, and the results lack independent
 semantic verification. They are exploratory observations, not final benchmark claims or proof of
-answer accuracy. The original hierarchical default is unchanged. The live production-path result
-is stored separately when run, with timing fields measured around actual service queries.
+answer accuracy. Unified global RRF is now the configured default; hierarchical RRF remains
+selectable. The live production-path result is stored separately when run, with timing fields
+measured around actual service queries.
 Latencies from separate processes remain exploratory observations, not controlled performance
 benchmarks.
 

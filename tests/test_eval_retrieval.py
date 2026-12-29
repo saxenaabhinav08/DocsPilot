@@ -475,7 +475,6 @@ def test_external_question_evaluation_uses_production_unified_strategy(
         dataset_dir,
         tmp_path / "report",
         questions_file=question_file,
-        fusion_strategy="unified_global_rrf",
     )
 
     assert report["query_count"] == 1
@@ -616,7 +615,9 @@ def test_each_mode_runs_only_its_enabled_retrieval_components(mode: str, tmp_pat
         assert "bm25" in stages
         assert "dense" not in stages
         assert "query_embedding" not in stages
-        assert all(index.bm25 is not None for index in service.indexes.values())
+        assert service.fusion_strategy == "unified_global_rrf"
+        assert service.global_bm25_build_count == 1
+        assert len(service._global_bm25_cache) == 1
     elif mode == "dense":
         assert "dense" in stages
         assert "query_embedding" in stages
@@ -658,9 +659,9 @@ def test_existing_report_directory_is_not_overwritten(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("mode_args", "expected_mode", "expected_fusion"),
     [
-        ([], "hybrid", "hierarchical_rrf"),
-        (["--retrieval-mode", "bm25"], "bm25", "hierarchical_rrf"),
-        (["--retrieval-mode", "dense"], "dense", "hierarchical_rrf"),
+        ([], "hybrid", "unified_global_rrf"),
+        (["--retrieval-mode", "bm25"], "bm25", "unified_global_rrf"),
+        (["--retrieval-mode", "dense"], "dense", "unified_global_rrf"),
         (["--fusion-strategy", "unified_global_rrf"], "hybrid", "unified_global_rrf"),
     ],
 )
