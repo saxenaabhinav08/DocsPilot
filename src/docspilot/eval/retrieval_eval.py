@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, cast
 from urllib.parse import unquote
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from docspilot.core.config import Settings
 from docspilot.core.qdrant import create_qdrant_client
@@ -56,14 +56,29 @@ class EvaluationRecord(Protocol):
 
 
 class QuestionFileEntry(BaseModel):
-    """One user-supplied retrieval question and its exact page evidence."""
+    """One user-supplied question with legacy or multiple exact page quotes."""
 
     model_config = ConfigDict(extra="forbid")
 
     library: str = Field(min_length=1)
     question: str = Field(min_length=1)
     page_url: str = Field(min_length=1)
-    exact_quote: str = Field(min_length=1)
+    exact_quote: str | None = Field(default=None, min_length=1)
+    exact_quotes: list[str] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_quote_representation(self) -> QuestionFileEntry:
+        """Require exactly one quote representation and distinct list entries."""
+        if (self.exact_quote is None) == (self.exact_quotes is None):
+            raise ValueError("provide either exact_quote or exact_quotes, but not both")
+        if self.exact_quotes is not None and len(set(self.exact_quotes)) != len(self.exact_quotes):
+            raise ValueError("exact_quotes must not contain duplicate passages")
+        return self
+
+    @property
+    def quotes(self) -> list[str]:
+        """Return the validated passage list for either supported input shape."""
+        return self.exact_quotes if self.exact_quotes is not None else [cast(str, self.exact_quote)]
 
 
 @dataclass(frozen=True)
@@ -106,23 +121,31 @@ def load_question_file(path: Path, corpus: PinnedCorpus) -> list[FileEvaluationR
                 {"line": str(line_number), "reason": "page URL is absent from pinned corpus"}
             )
             continue
-        if entry.exact_quote not in page_text:
-            issues.append(
-                {"line": str(line_number), "reason": "exact quote is absent from pinned page"}
-            )
+        quotes = entry.quotes
+        invalid_quote = False
+        for quote_index, quote in enumerate(quotes, start=1):
+            if quote not in page_text:
+                reason = "exact quote is absent from pinned page"
+                if entry.exact_quotes is not None:
+                    reason = f"exact quote {quote_index} is absent from pinned page"
+                issues.append({"line": str(line_number), "reason": reason})
+                invalid_quote = True
+        if invalid_quote:
             continue
-        evidence = GoldEvidence(
-            source=entry.library,
-            url=entry.page_url,
-            heading_path=[],
-            quote=entry.exact_quote,
-        )
         records.append(
             FileEvaluationRecord(
                 id=f"question-file-{line_number:06d}",
                 question=entry.question,
                 source=entry.library,
-                gold_evidence=[evidence],
+                gold_evidence=[
+                    GoldEvidence(
+                        source=entry.library,
+                        url=entry.page_url,
+                        heading_path=[],
+                        quote=quote,
+                    )
+                    for quote in quotes
+                ],
             )
         )
     if issues:

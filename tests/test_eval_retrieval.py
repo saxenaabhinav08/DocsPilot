@@ -221,6 +221,104 @@ def test_question_file_accepts_only_exact_quotes_from_its_pinned_page(tmp_path: 
     assert records[0].gold_evidence[0].quote == "alpha beta gamma delta"
 
 
+def test_question_file_accepts_multiple_exact_quotes_from_its_pinned_page(tmp_path: Path) -> None:
+    pin = CorpusPin(
+        repo="https://example.invalid/fastapi.git",
+        docs_path="docs",
+        base_url="https://docs/a",
+        version="fixture",
+        license="MIT",
+        commit="a" * 40,
+    )
+    question_file = tmp_path / "questions.jsonl"
+    question_file.write_text(
+        json.dumps(
+            {
+                "library": "fastapi",
+                "question": "How does the documented behavior work?",
+                "page_url": "https://docs/a",
+                "exact_quotes": ["first exact passage", "second exact passage"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    corpus = PinnedCorpus(
+        {"fastapi": pin},
+        "fixture-corpus",
+        {("fastapi", "https://docs/a"): "first exact passage\nsecond exact passage"},
+        (),
+    )
+
+    records = load_question_file(question_file, corpus)
+
+    assert len(records) == 1
+    assert [item.quote for item in records[0].gold_evidence] == [
+        "first exact passage",
+        "second exact passage",
+    ]
+
+
+def test_question_file_validates_every_passage_in_multiple_quote_input(tmp_path: Path) -> None:
+    pin = CorpusPin(
+        repo="https://example.invalid/fastapi.git",
+        docs_path="docs",
+        base_url="https://docs/a",
+        version="fixture",
+        license="MIT",
+        commit="a" * 40,
+    )
+    question_file = tmp_path / "questions.jsonl"
+    question_file.write_text(
+        json.dumps(
+            {
+                "library": "fastapi",
+                "question": "Question?",
+                "page_url": "https://docs/a",
+                "exact_quotes": ["valid exact passage", "missing passage"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    corpus = PinnedCorpus(
+        {"fastapi": pin},
+        "fixture-corpus",
+        {("fastapi", "https://docs/a"): "valid exact passage"},
+        (),
+    )
+
+    with pytest.raises(QuestionFileValidationError) as error:
+        load_question_file(question_file, corpus)
+
+    assert error.value.issues == [
+        {"line": "1", "reason": "exact quote 2 is absent from pinned page"}
+    ]
+
+
+def test_multi_quote_metrics_use_any_quote_for_hit_and_fraction_for_recall() -> None:
+    item = _item(
+        "multi",
+        evidence=[
+            _evidence("first full quote"),
+            _evidence("second full quote", source="pydantic", url="https://docs/b"),
+        ],
+    )
+    first = _chunk("first full quote", chunk_id="first")
+    second = _chunk("second full quote", source="pydantic", url="https://docs/b", chunk_id="second")
+
+    report = evaluate_queries(
+        [item],
+        lambda _query, _top_k: _retrieval([first, second]),
+        chunks_by_source={"fastapi": [first], "pydantic": [second]},
+    )
+
+    strict = report["per_query"][0]["metrics"]["strict"]
+    assert strict["1"] == {"hit": True, "recall": 0.5, "mrr": 1.0}
+    assert strict["10"] == {"hit": True, "recall": 1.0, "mrr": 1.0}
+    assert report["per_query"][0]["strict_match_ranks_by_evidence"] == {"0": 1, "1": 2}
+
+
 def test_invalid_question_file_aborts_before_qdrant_or_retrieval(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
