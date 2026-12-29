@@ -112,7 +112,7 @@ class _SyntheticCache:
 
 
 def synthetic_cases() -> list[SyntheticCase]:
-    """Return deterministic cases A–L using fictional documentation evidence."""
+    """Return deterministic cases A–M using fictional documentation evidence."""
     evidence = "The fixture setting `cache_enabled` defaults to false."
     return [
         SyntheticCase(
@@ -330,6 +330,14 @@ async def _run_case(case: SyntheticCase, cache: GenerationCache) -> dict[str, ob
         "retrieval_ms": usage.get("retrieval_ms"),
         "generation_ms": usage.get("generate_ms"),
         "ttft_ms": usage.get("ttft_ms"),
+        "service_event_sequence": [name for name, _payload in events],
+        "response_boundary": (
+            "ProviderChunk.text was a non-string value; answer_events caught the TypeError and "
+            "emitted an error event. This exercises the generator-to-answer-processing boundary, "
+            "not the HTTP adapter parser."
+            if case.failure == "malformed_response"
+            else None
+        ),
         "error_class": (
             case.failure
             if observed in ("provider_error", "timeout", "malformed_response")
@@ -431,8 +439,13 @@ def evaluate_cases(cases: list[SyntheticCase]) -> dict[str, Any]:
             "attempted_cases": len(results),
             "completed_executions": len(results) - execution_failures,
             "execution_failures": execution_failures,
+            "provider_errors": counts["provider_error"],
             "timeouts": counts["timeout"],
+            "empty_responses": counts["empty_response"],
+            "malformed_responses": counts["malformed_response"],
             "invalid_responses": counts["empty_response"] + counts["malformed_response"],
+            "citation_refusals": counts["citation_refused"],
+            "explicit_abstentions": counts["abstained"],
             "valid_response_rate": {
                 "numerator": valid_terminal_responses,
                 "denominator": len(results),
@@ -523,6 +536,7 @@ def evaluate_cases(cases: list[SyntheticCase]) -> dict[str, Any]:
             },
             "unexpected_outcome_case_ids": unexpected_outcomes,
             "semantic_assessment_coverage": semantic_coverage,
+            "semantic_assessment_coverage_denominator": len(cases),
             "semantic_assessment_provenance": "fixture labels only; no semantic judging performed",
             "external_llm_requests": 0,
             "generation_latency_ms": {
@@ -545,6 +559,17 @@ def markdown_summary(report: dict[str, Any]) -> str:
     metrics = report["metrics"]
     if not isinstance(metrics, dict):
         raise ValueError("report metrics must be an object")
+    valid_rate = metrics["valid_response_rate"]
+    citation_rate = metrics["citation_reference_validity_rate"]
+    latency = metrics["generation_latency_ms"]
+    citation_rate_text = "unavailable" if citation_rate is None else f"{citation_rate:.1%}"
+    latency_median = "unavailable" if latency["median"] is None else f"{latency['median']:.3f} ms"
+    latency_p95 = "unavailable" if latency["p95"] is None else f"{latency['p95']:.3f} ms"
+    semantic_coverage = metrics["semantic_assessment_coverage"]
+    coverage_text = ", ".join(
+        f"{name} {count}/{metrics['semantic_assessment_coverage_denominator']}"
+        for name, count in semantic_coverage.items()
+    )
     rows = [
         "# M4C.1 Synthetic Generation Evaluation",
         "",
@@ -552,22 +577,38 @@ def markdown_summary(report: dict[str, Any]) -> str:
         "",
         "## Method",
         "",
-        "Controlled A–L responses were passed through the existing `answer_events` and citation-",
-        "validation path. A fake generator yielded fixed text or a controlled exception; no HTTP",
-        "adapter, real provider, retrieval service, or dataset loader was constructed.",
+        "Controlled A–M responses were passed through the existing `answer_events` and citation-",
+        "validation path. A fake generator yielded fixed text, a controlled exception, or a",
+        "malformed `ProviderChunk`; no HTTP adapter, real provider, retrieval service, or dataset",
+        "loader was constructed. Case M violates the `ProviderChunk.text: str` contract; the",
+        "answer-processing path catches its TypeError and emits an error event. This does not",
+        "exercise the HTTP adapter's response parser.",
         "",
         "## Results",
         "",
         f"- Cases: {metrics['total_cases']} attempted; "
         f"{metrics['completed_executions']} completed; {metrics['execution_failures']} failures "
-        f"({metrics['timeouts']} timeout).",
+        f"({metrics['provider_errors']} provider exception, {metrics['timeouts']} timeout, "
+        f"{metrics['malformed_responses']} malformed response).",
+        f"- Valid terminal responses: {valid_rate['numerator']}/{valid_rate['denominator']} "
+        f"({valid_rate['rate']:.1%}).",
+        f"- Invalid responses: {metrics['invalid_responses']} "
+        f"(empty {metrics['empty_responses']}, malformed {metrics['malformed_responses']}); "
+        f"citation refusals: {metrics['citation_refusals']}; explicit abstentions: "
+        f"{metrics['explicit_abstentions']}.",
         f"- Mechanical expectation agreement: "
         f"{metrics['mechanical_expectation_agreement']['numerator']}/"
         f"{metrics['mechanical_expectation_agreement']['denominator']}",
-        f"- Answered: {metrics['answered_count']}; abstained: {metrics['abstained_count']}; "
-        f"invalid empty response: {metrics['invalid_responses']}",
+        f"- Answered: {metrics['answered_count']}; abstained: {metrics['abstained_count']}.",
         f"- Citation reference validity: {metrics['citation_reference_valid_cases']}/"
-        f"{metrics['citation_applicable_answered_cases']} applicable answered responses.",
+        f"{metrics['citation_applicable_answered_cases']} "
+        f"({citation_rate_text}) applicable answered responses.",
+        f"- Citation problems: missing {metrics['missing_citation_cases']}; "
+        f"unknown IDs {metrics['unknown_citation_cases']}.",
+        f"- Semantic fixture-label coverage (assessed/total): {coverage_text}. These are fixture "
+        "labels, not model-accuracy results.",
+        f"- Synthetic orchestration latency: median {latency_median}; P95 {latency_p95} "
+        "(not provider latency).",
         f"- External LLM requests: {metrics['external_llm_requests']}.",
         "",
         "## Case outcomes",

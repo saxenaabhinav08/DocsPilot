@@ -241,3 +241,24 @@ written to a new `evals/reports/m4c1-synthetic-generation/` directory and are ne
 This report evaluates generation evaluation infrastructure using controlled synthetic responses.
 It does not measure the answer quality, hallucination rate or faithfulness of an actual language
 model.
+
+### Read-only corpus Git metadata investigation
+
+The M4C.1 integrity investigation found 644 additional Git-internal files in the FastAPI corpus
+object pack directory: 161 complete `.pack`, `.idx`, `.promisor`, and `.rev` groups, totaling
+547,471 bytes. Both corpus clones use `partialclonefilter=blob:none`; lazy object retrieval is the
+likely cause, but the cause was not conclusively established. All 9,662 files in the earlier
+protected snapshot retained their sizes and SHA-256 hashes. FastAPI remained at
+`79cab5bed28b24d92c185d236feb33f5783dfeb3`, Pydantic at
+`becee9cc0ef8132e854762448fde76aa56608c6b`, and the indexed document fingerprint remained
+`469debda2168774f7f9e7cff61a285edec30c79bdf8083d147be9aac8dbdd2bf`. Qdrant files, historical
+datasets, review logs, and existing evaluation reports were unchanged. The owner accepted this
+specific 644-file Git metadata exception; it does not authorize corpus-content, dataset, index, or
+report changes.
+
+A later pre-execution inventory for the corrective M4C.1 run found 184 further FastAPI pack files
+(46 complete four-file groups; 270,487 bytes) beyond the earlier snapshot. Their origin is
+unconfirmed and they are not included in the owner's accepted 644-file exception. They were left
+untouched. For future read-only corpus Git audits, set
+`GIT_NO_LAZY_FETCH=1` and `GIT_OPTIONAL_LOCKS=0` before running Git commands, and avoid commands
+that can trigger object retrieval or maintenance.

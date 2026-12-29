@@ -45,7 +45,12 @@ def test_synthetic_success_and_mechanical_citation_outcomes_are_deterministic(
     assert metrics["total_cases"] == metrics["attempted_cases"] == 13
     assert metrics["completed_executions"] == 10
     assert metrics["execution_failures"] == 3
+    assert metrics["provider_errors"] == 1
     assert metrics["timeouts"] == 1
+    assert metrics["empty_responses"] == 1
+    assert metrics["malformed_responses"] == 1
+    assert metrics["citation_refusals"] == 2
+    assert metrics["explicit_abstentions"] == 2
     assert metrics["external_llm_requests"] == 0
     assert metrics["generation_latency_ms"]["count"] == 10
     assert metrics["generation_latency_ms"]["median"] >= 0
@@ -126,6 +131,8 @@ def test_malformed_provider_response_chunk_is_classified_without_escaping() -> N
     assert result["observed_outcome"] == "malformed_response"
     assert result["error_class"] == "malformed_response"
     assert result["mechanical_expectation_met"] is True
+    assert result["service_event_sequence"] == ["sources", "error"]
+    assert "not the HTTP adapter parser" in result["response_boundary"]
     assert report["metrics"]["execution_failures"] == 1
 
 
@@ -150,13 +157,19 @@ def test_empty_duplicate_and_invalid_case_inputs_are_rejected() -> None:
 
 
 def test_json_and_markdown_reports_are_stable_and_keep_limitations(tmp_path: Path) -> None:
-    report = evaluate_cases([_cases_by_id()["A-supported-answer"]])
+    report = evaluate_cases(synthetic_cases())
     first_json = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     second_json = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     assert first_json == second_json
     first_markdown = markdown_summary(report)
     assert first_markdown == markdown_summary(report)
     assert "does not measure the answer quality" in first_markdown
+    assert "Valid terminal responses: 9/13 (69.2%)." in first_markdown
+    assert "Invalid responses: 2 (empty 1, malformed 1)" in first_markdown
+    assert "citation refusals: 2; explicit abstentions: 2." in first_markdown
+    assert "Citation reference validity: 5/7 (71.4%)" in first_markdown
+    assert "Citation problems: missing 1; unknown IDs 1." in first_markdown
+    assert "Semantic fixture-label coverage" in first_markdown
     json_path, markdown_path = write_report(report, tmp_path / "report")
     assert json.loads(json_path.read_text(encoding="utf-8")) == report
     assert markdown_path.read_text(encoding="utf-8") == first_markdown
