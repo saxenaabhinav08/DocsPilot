@@ -10,6 +10,14 @@ import httpx
 
 from docspilot.core.config import get_settings
 from docspilot.core.qdrant import create_qdrant_client
+from docspilot.eval.controlled_generation import (
+    ControlledEvaluationConfig,
+    GeneratorFactory,
+    Strategy,
+    controlled_dry_run_plan,
+    load_controlled_questions,
+    run_controlled_evaluation,
+)
 from docspilot.eval.dataset import (
     DatasetHeaderV2,
     file_sha256,
@@ -19,6 +27,13 @@ from docspilot.eval.dataset import (
     write_counts,
 )
 from docspilot.eval.review import review_dataset, review_tuning_only
+from docspilot.generation.providers import (
+    Generator,
+    HttpGenerator,
+    ProviderAttemptBudget,
+    RateLimiter,
+    gemini_thinking_config,
+)
 from docspilot.retrieval.collections import STRATEGIES, resolve_sources
 from docspilot.retrieval.components import (
     BasicQueryRewriter,
@@ -26,6 +41,7 @@ from docspilot.retrieval.components import (
     SentenceTransformerEmbedder,
 )
 from docspilot.retrieval.fusion import FUSION_STRATEGIES, FusionStrategy
+from docspilot.retrieval.models import RetrievalResult
 from docspilot.retrieval.multisource import search_sources
 
 
@@ -210,14 +226,22 @@ def main() -> None:
         "--output-dir", type=Path, default=Path("evals/reports/m4b-rrf-sensitivity")
     )
     generation_eval_parser = subparsers.add_parser(
-        "eval-generation", help="evaluate generation infrastructure with synthetic responses only"
+        "eval-generation", help="run synthetic checks or plan controlled exploratory generation"
     )
     generation_eval_parser.add_argument("--synthetic-only", action="store_true")
     generation_eval_parser.add_argument("--provider", help="unsupported in M4C.1")
     generation_eval_parser.add_argument("--final", action="store_true", help="unsupported in M4C.1")
+    generation_eval_parser.add_argument("--controlled-provider", action="store_true")
+    generation_eval_parser.add_argument("--input", type=Path)
+    generation_eval_parser.add_argument("--model")
+    generation_eval_parser.add_argument("--attempt-budget", type=int)
+    generation_eval_parser.add_argument("--timeout", type=float)
     generation_eval_parser.add_argument(
-        "--output-dir", type=Path, default=Path("evals/reports/m4c1-synthetic-generation")
+        "--retrieval-strategy", action="append", choices=FUSION_STRATEGIES
     )
+    generation_eval_parser.add_argument("--dry-run", action="store_true")
+    generation_eval_parser.add_argument("--live-authorized", action="store_true")
+    generation_eval_parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
     if args.command == "search":
         settings = get_settings()
@@ -503,13 +527,152 @@ def main() -> None:
         print(f"Saved RRF sensitivity results: {output_dir}")
         print(json.dumps(report["baseline_replay"], sort_keys=True, indent=2))
     elif args.command == "eval-generation":
+        if args.controlled_provider:
+            if args.synthetic_only or args.final:
+                parser.error("controlled provider mode conflicts with synthetic/final mode")
+            if args.dry_run and args.live_authorized:
+                parser.error("--dry-run and --live-authorized cannot be combined")
+            if args.input is None or args.provider is None or args.model is None:
+                parser.error("controlled mode requires --input, --provider, and --model")
+            if args.attempt_budget is None or args.timeout is None:
+                parser.error("controlled mode requires --attempt-budget and --timeout")
+            try:
+                questions = load_controlled_questions(args.input)
+                config = ControlledEvaluationConfig(
+                    provider=args.provider,
+                    model=args.model,
+                    max_provider_attempts=args.attempt_budget,
+                    timeout_seconds=args.timeout,
+                    strategies=tuple(args.retrieval_strategy or ["unified_global_rrf"]),
+                    live_authorized=args.live_authorized,
+                )
+                output_dir = args.output_dir
+                if output_dir is None:
+                    if not args.dry_run:
+                        raise ValueError("controlled execution requires an explicit --output-dir")
+                    output_dir = Path("evals/reports/controlled-generation")
+                if args.dry_run:
+                    dry_plan = controlled_dry_run_plan(args.input, config, questions, output_dir)
+                else:
+                    if not args.live_authorized:
+                        raise ValueError("controlled execution requires --live-authorized")
+                    if output_dir.exists():
+                        raise FileExistsError(f"Evaluation output already exists: {output_dir}")
+                    if args.provider not in {"gemini", "groq"}:
+                        raise ValueError("supported controlled providers are gemini and groq")
+                    settings = get_settings()
+                    credential = (
+                        settings.generation_gemini_api_key
+                        if args.provider == "gemini"
+                        else settings.generation_groq_api_key
+                    )
+                    if credential is None or not credential.get_secret_value():
+                        raise ValueError(
+                            f"Missing credentials for selected provider {args.provider}"
+                        )
+                    root = _repository_root()
+                    qdrant = create_qdrant_client(settings, root / ".data" / "qdrant")
+                    embedder = SentenceTransformerEmbedder(settings.embedding_model)
+                    reranker = (
+                        CrossEncoderReranker(settings.reranker_model)
+                        if settings.retrieval_rerank_enabled
+                        else None
+                    )
+                    rpm = (
+                        settings.generation_gemini_rpm
+                        if args.provider == "gemini"
+                        else settings.generation_groq_rpm
+                    )
+                    endpoint = (
+                        settings.generation_gemini_endpoint
+                        if args.provider == "gemini"
+                        else settings.generation_groq_endpoint
+                    )
+                    cache_path = root / settings.generation_cache_path
+                    cache_before = cache_path.stat().st_mtime_ns if cache_path.exists() else None
+
+                    def retrieval_factory(question: str, strategy: Strategy) -> RetrievalResult:
+                        return search_sources(
+                            qdrant,
+                            question,
+                            root / "sources.yaml",
+                            strategy=settings.retrieval_strategy,
+                            embedding_model=settings.embedding_model,
+                            fusion_strategy=cast(FusionStrategy, strategy),
+                            embedder=embedder,
+                            reranker=reranker,
+                            dense_enabled=settings.retrieval_dense_enabled,
+                            bm25_enabled=settings.retrieval_bm25_enabled,
+                            hybrid_enabled=settings.retrieval_hybrid_enabled,
+                            rerank_enabled=settings.retrieval_rerank_enabled,
+                            rewrite_enabled=settings.retrieval_query_rewrite_enabled,
+                            top_k=settings.retrieval_top_k,
+                            candidate_k=settings.retrieval_candidate_k,
+                        )
+
+                    def generator_factory(
+                        run_config: ControlledEvaluationConfig, budget: ProviderAttemptBudget
+                    ) -> Generator:
+                        return HttpGenerator(
+                            provider=run_config.provider,
+                            model=run_config.model,
+                            endpoint=endpoint,
+                            api_key=credential.get_secret_value(),
+                            rpm=rpm,
+                            timeout=run_config.timeout_seconds,
+                            max_retries=0,
+                            limiter=RateLimiter(rpm),
+                            attempt_budget=budget,
+                            thinking_config=(
+                                gemini_thinking_config(
+                                    run_config.model,
+                                    thinking_level=settings.generation_gemini_thinking_level,
+                                    thinking_budget=settings.generation_gemini_thinking_budget,
+                                )
+                                if run_config.provider == "gemini"
+                                else None
+                            ),
+                        )
+
+                    report = run_controlled_evaluation(
+                        questions,
+                        config,
+                        retrieval_factory=retrieval_factory,
+                        generator_factory=cast(GeneratorFactory, generator_factory),
+                        output_dir=output_dir,
+                        run_metadata={
+                            "input_sha256": controlled_dry_run_plan(
+                                args.input, config, questions, output_dir
+                            )["input_sha256"],
+                            "mocked_provider": False,
+                        },
+                    )
+                    if (
+                        cache_path.exists()
+                        and cache_before is not None
+                        and cache_path.stat().st_mtime_ns != cache_before
+                    ):
+                        raise RuntimeError(
+                            "Production generation cache changed during controlled evaluation"
+                        )
+                    qdrant.close()
+                    print(json.dumps(report, sort_keys=True, indent=2))
+                    return
+            except (OSError, ValueError) as error:
+                print(f"Controlled evaluation refused: {error}", file=sys.stderr)
+                raise SystemExit(2) from error
+            print(json.dumps(dry_plan, sort_keys=True, indent=2))
+            if dry_plan["may_be_incomplete"]:
+                print("Warning: budget is below planned logical requests; run may be incomplete.")
+            return
         if not args.synthetic_only or args.provider is not None or args.final:
             parser.error(
                 "M4C.1 supports only --synthetic-only; "
                 "real-provider and finalized modes are refused"
             )
         root = _repository_root()
-        output_dir = args.output_dir if args.output_dir.is_absolute() else root / args.output_dir
+        output_dir = args.output_dir or Path("evals/reports/m4c1-synthetic-generation")
+        output_dir = output_dir if output_dir.is_absolute() else root / output_dir
         try:
             from docspilot.eval.generation_eval import run_synthetic_evaluation
 

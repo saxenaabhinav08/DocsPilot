@@ -208,6 +208,46 @@ measured around actual service queries.
 Latencies from separate processes remain exploratory observations, not controlled performance
 benchmarks.
 
+### Provider request budgets for live generation evaluations
+
+`ProviderAttemptBudget` is an evaluation-owned, concurrency-safe counter injected into the
+HTTP provider adapter. Each explicit HTTP attempt reserves one unit immediately before
+`httpx` dispatch. Reservations are conservative: a cancellation after reservation is not
+refunded, and local dispatch does not prove that a provider received or billed the request.
+Explicit retries reserve separate units; fallback generators must receive the same budget
+instance. Exhaustion raises a distinct `ProviderBudgetExhausted` outcome before dispatch,
+which the streaming service reports as `budget_exhausted`, never as an abstention or answer.
+Cache hits bypass transport and do not consume attempts. Synthetic generation evaluation
+continues to use disposable in-memory caches. Controlled live comparisons should disable the
+cache (or use isolated namespaces) and share one budget across questions and paired arms.
+
+The adapter uses direct `httpx` streaming without SDK retries, configured automatic retries,
+redirect following, reconnects, or network work during initialization. Its visible retry loop
+is budgeted. The counter reports configured, reserved, locally dispatched, successful and
+failed attempts, cache hits, and budget blocks; it cannot establish provider-side billing or
+receipt. Provider, model, pricing, free-tier eligibility and account billing must be reviewed
+separately. No live generation evaluation is authorized by this implementation, and no request
+is sent by the synthetic-only evaluation command.
+
+For a future ten-question smoke test, the required controls are: ten logical requests, a shared
+budget of ten outbound attempts, one explicitly approved provider and model, zero retries,
+fallback disabled, cache disabled or isolated, the existing request timeout, and stop-on-budget
+exhaustion. Provider/model values remain unset until separately approved after availability and
+pricing review; no configuration is treated as evidence of free-tier access.
+
+The current planning-only CLI is:
+
+```powershell
+uv run docspilot eval-generation --controlled-provider --input <questions.jsonl> `
+  --provider <approved-provider> --model <approved-model> --attempt-budget 10 `
+  --timeout 30 --retrieval-strategy unified_global_rrf --dry-run
+```
+
+Add `--retrieval-strategy hierarchical_rrf` a second time for a paired plan. This command
+validates input and prints a plan only; it does not read credentials, initialize retrieval,
+create the output directory, or send requests. Live execution remains refused until separately
+authorized and its execution wiring is complete.
+
 ## Schema-v2 finalized artifact contract (Stage 3C)
 
 The internal manifest-v2 contract binds final split bytes, replay-derived ledger state and revision
