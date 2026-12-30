@@ -28,12 +28,30 @@ from docspilot.retrieval.components import (
 from docspilot.retrieval.multisource import MultiSourceRetrievalService
 
 
+def _resolve_application_root(module_file: Path, configured_root: Path | None) -> Path:
+    """Resolve repository resources for a checkout or an explicitly configured package root."""
+    if configured_root is not None:
+        root = configured_root.resolve()
+        if not (root / "sources.yaml").is_file():
+            raise FileNotFoundError(f"Configured application root has no sources.yaml: {root}")
+        return root
+
+    module_path = module_file.resolve()
+    for parent in module_path.parents:
+        if (parent / "sources.yaml").is_file():
+            return parent
+    raise FileNotFoundError(
+        "Could not locate sources.yaml from the installed application; "
+        "set DOCSPILOT_REPOSITORY_ROOT"
+    )
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     """Configure logging and load reusable retrieval indexes at process startup."""
     settings = get_settings()
     configure_logging(settings.log_level)
-    root = Path(__file__).resolve().parents[3]
+    root = _resolve_application_root(Path(__file__), getattr(settings, "repository_root", None))
     client = create_qdrant_client(settings, root / ".data" / "qdrant")
     embedder_factory = (
         (lambda: SentenceTransformerEmbedder(settings.embedding_model))

@@ -226,8 +226,8 @@ redirect following, reconnects, or network work during initialization. Its visib
 is budgeted. The counter reports configured, reserved, locally dispatched, successful and
 failed attempts, cache hits, and budget blocks; it cannot establish provider-side billing or
 receipt. Provider, model, pricing, free-tier eligibility and account billing must be reviewed
-separately. No live generation evaluation is authorized by this implementation, and no request
-is sent by the synthetic-only evaluation command.
+separately. No live provider evaluation was performed as part of this implementation, and the
+synthetic-only evaluation command sends no provider requests.
 
 For a future ten-question smoke test, the required controls are: ten logical requests, a shared
 budget of ten outbound attempts, one explicitly approved provider and model, zero retries,
@@ -235,7 +235,7 @@ fallback disabled, cache disabled or isolated, the existing request timeout, and
 exhaustion. Provider/model values remain unset until separately approved after availability and
 pricing review; no configuration is treated as evidence of free-tier access.
 
-The current planning-only CLI is:
+The controlled CLI's dry-run planning form is:
 
 ```powershell
 uv run docspilot eval-generation --controlled-provider --input <questions.jsonl> `
@@ -245,8 +245,9 @@ uv run docspilot eval-generation --controlled-provider --input <questions.jsonl>
 
 Add `--retrieval-strategy hierarchical_rrf` a second time for a paired plan. This command
 validates input and prints a plan only; it does not read credentials, initialize retrieval,
-create the output directory, or send requests. Live execution remains refused until separately
-authorized and its execution wiring is complete.
+create the output directory, or send requests. Live execution is a separate path that requires
+explicit `--live-authorized`, selected-provider credentials, and a new output directory; it can
+send provider requests and should be run only after separate approval.
 
 ## Schema-v2 finalized artifact contract (Stage 3C)
 
