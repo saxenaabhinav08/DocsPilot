@@ -240,8 +240,10 @@ sources.yaml      Upstream documentation locations and source metadata
 - Retrieval results above are exploratory, and the 147-question set informed strategy selection.
 - Upstream documentation is tracked as `upstream-main`; reproducing a historical corpus requires
   the corresponding local source revision and index provenance.
-- The repository does not currently select or include a project license. Do not infer one from
-  upstream documentation license metadata.
+- DocsPilot is licensed under MIT; see [LICENSE](LICENSE). This project license does not override
+  the terms for third-party dependencies, upstream documentation, or embedding models. Review
+  those components' own notices and terms; this statement is not a comprehensive legal-compliance
+  assessment.
 
 ## Author
 
