@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -1040,19 +1041,27 @@ def test_deterministic_split_and_finalized_bytes(tmp_path: Path) -> None:
 
 
 def test_v1_final_manifest_matches_head_golden_bytes(tmp_path: Path) -> None:
-    """Schema-v1 bytes retain the manifest hash captured from committed HEAD."""
+    """Schema-v1 keeps its historical native-newline manifest and seal bytes.
+
+    Text serialization uses the platform's native newline translation, so raw-byte
+    hashes differ between Windows and POSIX. These per-environment goldens preserve
+    historical compatibility; they do not require cross-platform byte-identical
+    dataset generation. Integrity verification continues hashing the actual bytes.
+    """
     source = _write_provisional(tmp_path / "source", _fixture_items())
     output = tmp_path / "final" / "m4a-reviewed-1"
     promotion.promote_dataset(
         source_dir=source, output_dir=output, dataset_version=output.name, seed=17, apply=True
     )
-    assert file_sha256(output / "manifest.json") == (
-        "8708bbe032c2f9f8fc257d7cf4fd3a7cf13ad0c58b3b5d318610a27b91f9f32f"
-    )
+    if os.linesep == "\r\n":
+        expected_manifest_hash = "8708bbe032c2f9f8fc257d7cf4fd3a7cf13ad0c58b3b5d318610a27b91f9f32f"
+        expected_seal_hash = "6fa475be0774d50a4e63eb9ecb9dc9c5d27aa35a61e9f3d930e6b8bbaa64b929"
+    else:
+        expected_manifest_hash = "433a925491d106669f39c81e717268bdc13d73340be46161ba90cbbb62b3bc3e"
+        expected_seal_hash = "61198d90150347a983456e3993679590ba1fb5f766e2fe51d12c0f63e2a35245"
+    assert file_sha256(output / "manifest.json") == (expected_manifest_hash)
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
-    assert (
-        manifest["seal_hash"] == "6fa475be0774d50a4e63eb9ecb9dc9c5d27aa35a61e9f3d930e6b8bbaa64b929"
-    )
+    assert manifest["seal_hash"] == expected_seal_hash
     verify_finalized_manifest(output)
 
 
