@@ -10,6 +10,7 @@ import random
 import re
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 
 import httpx
@@ -19,19 +20,26 @@ from docspilot.eval.corpus import PinnedCorpus, SourceSection, load_pinned_corpu
 from docspilot.eval.dataset import (
     CATEGORIES,
     SOURCES,
+    V2_CATEGORIES,
     CandidatePayload,
     Category,
+    DatasetCounts,
     DatasetHeader,
     DatasetItem,
+    DatasetItemV2,
+    DatasetRecord,
+    DatasetV2Counts,
     FilterReport,
     GeneratedWith,
     LocalBM25Searcher,
     QuestionEmbedder,
     append_jsonl,
     corpus_version,
+    count_v2_items,
     deduplicate_questions,
     filter_candidates,
     force_unverified_unanswerables_to_tuning,
+    has_finalization_markers,
     load_jsonl,
     make_item,
     split_by_section,
@@ -467,6 +475,13 @@ def finalize_dataset(
     embedding_model: str = "BAAI/bge-small-en-v1.5",
 ) -> FilterReport:
     """Filter, split, hash, and report a completed candidate pool."""
+    if any(isinstance(candidate, DatasetItemV2) for candidate in candidates):
+        raise ValueError("Schema-v2 finalization is disabled until Phase 2B")
+    if has_finalization_markers(dataset_dir):
+        raise ValueError(
+            "Finalization destination contains existing dataset or finalization artifacts; "
+            "choose a new versioned destination. Existing files were not modified."
+        )
     embedder = SentenceTransformerEmbedder(embedding_model)
     section_paths: dict[tuple[str, str], set[tuple[str, ...]]] = defaultdict(set)
     for section in corpus.sections:
@@ -531,7 +546,7 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def write_methodology_counts(path: Path, items: list[DatasetItem]) -> None:
+def write_methodology_counts(path: Path, items: Sequence[DatasetRecord]) -> None:
     """Regenerate the methodology inventory section from the dataset files."""
     from docspilot.eval.dataset import count_items
 
@@ -540,14 +555,25 @@ def write_methodology_counts(path: Path, items: list[DatasetItem]) -> None:
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     if start_marker not in text or end_marker not in text:
         return
-    counts = count_items(items)
+    v2_items = [item for item in items if isinstance(item, DatasetItemV2)]
+    if v2_items and len(v2_items) != len(items):
+        raise ValueError("Methodology counts cannot mix schema-v1 and schema-v2 records")
+    is_v2 = bool(v2_items)
+    if is_v2:
+        counts_v2 = count_v2_items(v2_items)
+        counts: DatasetCounts | DatasetV2Counts = counts_v2
+        c_partial_count: int | None = counts_v2["c_partial_with_uncertainty"]
+    else:
+        counts = count_items(items)
+        c_partial_count = None
     lines = [
         start_marker,
         "| Measure | Count |",
         "|---|---:|",
         f"| Total | {counts['total']} |",
     ]
-    for category in CATEGORIES:
+    categories = (*V2_CATEGORIES, "unresolved") if is_v2 else CATEGORIES
+    for category in categories:
         lines.append(f"| Category `{category}` | {counts['by_category'].get(category, 0)} |")
     for split in ("tuning", "test"):
         lines.append(f"| Split `{split}` | {counts['by_split'].get(split, 0)} |")
@@ -559,9 +585,11 @@ def write_methodology_counts(path: Path, items: list[DatasetItem]) -> None:
             f"| Unverified | {counts['unverified']} |",
             f"| Answerable | {counts['answerable']} |",
             f"| Unanswerable | {counts['unanswerable']} |",
-            end_marker,
         ]
     )
+    if c_partial_count is not None:
+        lines.append(f"| Class C partial with uncertainty | {c_partial_count} |")
+    lines.append(end_marker)
     updated = (
         text[: text.index(start_marker)]
         + "\n".join(lines)

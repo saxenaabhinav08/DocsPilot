@@ -6,7 +6,7 @@ import json
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -61,6 +61,102 @@ class GenerationTruncationError(RuntimeError):
             f"text_chars={text_chars}, thoughtsTokenCount={thoughts_tokens}, "
             "maxOutputTokens was reached); increase output capacity or lower thinking."
         )
+
+
+class ProviderBudgetExhausted(RuntimeError):
+    """Raised before transport dispatch when a shared provider-attempt budget is exhausted."""
+
+
+@dataclass
+class ProviderAttemptBudget:
+    """Concurrency-safe lifetime budget for outbound provider transport attempts.
+
+    Reservation happens immediately before ``httpx`` dispatch. Reserved attempts are never
+    refunded, including cancellation between reservation and transport dispatch. This is
+    conservative local accounting and does not prove remote receipt or billing.
+    """
+
+    maximum: int
+    consumed: int = 0
+    dispatched: int = 0
+    successful: int = 0
+    failed: int = 0
+    blocked: int = 0
+    cache_hits: int = 0
+    logical_requests: int = 0
+    outcomes: list[dict[str, object]] = field(default_factory=list)
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.maximum < 0:
+            raise ValueError("provider attempt budget must be non-negative")
+
+    async def reserve(self, provider: str, model: str, classification: str) -> int:
+        """Atomically reserve one attempt, or fail before any outbound request."""
+        async with self._lock:
+            if self.consumed >= self.maximum:
+                self.blocked += 1
+                raise ProviderBudgetExhausted(
+                    f"Provider attempt budget exhausted ({self.consumed}/{self.maximum})"
+                )
+            self.consumed += 1
+            attempt = self.consumed
+            self.outcomes.append(
+                {
+                    "provider": provider,
+                    "model": model,
+                    "attempt": attempt,
+                    "classification": classification,
+                    "outcome": "reserved",
+                }
+            )
+            return attempt
+
+    async def mark_dispatched(self, attempt: int) -> None:
+        """Record that local code entered the HTTP dispatch call."""
+        async with self._lock:
+            self.dispatched += 1
+            self._update(attempt, "dispatched")
+
+    async def finish(self, attempt: int, outcome: str) -> None:
+        """Record a local transport outcome without implying provider-side receipt."""
+        async with self._lock:
+            if outcome == "success":
+                self.successful += 1
+            else:
+                self.failed += 1
+            self._update(attempt, outcome)
+
+    async def record_logical_request(self) -> None:
+        """Count one logical generation request using this shared budget."""
+        async with self._lock:
+            self.logical_requests += 1
+
+    async def record_cache_hit(self) -> None:
+        """Record a cache response that bypassed provider transport."""
+        async with self._lock:
+            self.cache_hits += 1
+
+    def snapshot(self) -> dict[str, object]:
+        """Return secret-free accounting suitable for an evaluation report."""
+        return {
+            "configured_budget": self.maximum,
+            "consumed_attempts": self.consumed,
+            "remaining_attempts": self.maximum - self.consumed,
+            "dispatched_attempts": self.dispatched,
+            "successful_responses": self.successful,
+            "failed_responses": self.failed,
+            "cache_hits": self.cache_hits,
+            "logical_requests": self.logical_requests,
+            "budget_blocked_attempts": self.blocked,
+            "attempts": [dict(item) for item in self.outcomes],
+        }
+
+    def _update(self, attempt: int, outcome: str) -> None:
+        for record in self.outcomes:
+            if record["attempt"] == attempt:
+                record["outcome"] = outcome
+                return
 
 
 class Generator(Protocol):
@@ -169,6 +265,7 @@ class HttpGenerator:
         limiter: RateLimiter | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         thinking_config: dict[str, str | int] | None = None,
+        attempt_budget: ProviderAttemptBudget | None = None,
     ) -> None:
         """Configure an HTTP provider without making a network request."""
         if not api_key:
@@ -182,6 +279,7 @@ class HttpGenerator:
         self.max_retries = max_retries
         self.transport = transport
         self.thinking_config = thinking_config
+        self.attempt_budget = attempt_budget
 
     async def stream(self, request: GenerationRequest) -> AsyncIterator[ProviderChunk]:
         """Stream provider text and usage, retrying rate limits before output begins."""
@@ -220,16 +318,29 @@ class HttpGenerator:
         total_text_chars = 0
         for attempt in range(self.max_retries + 1):
             await self.limiter.acquire()
+            reservation = (
+                await self.attempt_budget.reserve(
+                    self.provider,
+                    self.model,
+                    "retry" if attempt else "initial",
+                )
+                if self.attempt_budget is not None
+                else None
+            )
             try:
                 async with httpx.AsyncClient(
                     timeout=self.timeout, transport=self.transport
                 ) as client:
+                    if self.attempt_budget is not None and reservation is not None:
+                        await self.attempt_budget.mark_dispatched(reservation)
                     async with client.stream("POST", url, headers=headers, json=body) as response:
                         if (
                             response.status_code in {429, 500, 502, 503, 504}
                             and attempt < self.max_retries
                         ):
                             await asyncio.sleep(min(2**attempt, 8))
+                            if self.attempt_budget is not None and reservation is not None:
+                                await self.attempt_budget.finish(reservation, "failed")
                             continue
                         response.raise_for_status()
                         async for line in response.aiter_lines():
@@ -308,10 +419,19 @@ class HttpGenerator:
                         total_tokens=_usage_int(last_usage, "totalTokenCount"),
                         text_chars=total_text_chars,
                     )
+                if self.attempt_budget is not None and reservation is not None:
+                    await self.attempt_budget.finish(reservation, "success")
                 return
             except httpx.HTTPStatusError:
+                if self.attempt_budget is not None and reservation is not None:
+                    await self.attempt_budget.finish(reservation, "failed")
                 raise
-            except (httpx.TimeoutException, httpx.TransportError):
+            except (httpx.TimeoutException, httpx.TransportError) as error:
+                if self.attempt_budget is not None and reservation is not None:
+                    await self.attempt_budget.finish(
+                        reservation,
+                        "timeout" if isinstance(error, httpx.TimeoutException) else "failed",
+                    )
                 if attempt >= self.max_retries:
                     raise
                 await asyncio.sleep(min(2**attempt, 8))

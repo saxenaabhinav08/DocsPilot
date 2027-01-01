@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,7 @@ from docspilot.retrieval.components import SentenceTransformerEmbedder
 
 MINIMUM_TOTAL = 200
 MINIMUM_UNANSWERABLE = 40
+_WINDOWS_RENAME_DELAYS_SECONDS = (0.05, 0.1, 0.2, 0.4)
 
 
 def prepare_dataset(
@@ -221,7 +224,7 @@ def _write_prepared_directory(
         )
         if destination.exists():
             raise FileExistsError(f"Prepared output already exists: {destination}")
-        os.replace(temp_path, destination)
+        _replace_prepared_directory(temp_path, destination)
     except Exception:
         if temp_path.exists():
             shutil.rmtree(temp_path)
@@ -233,6 +236,90 @@ def _write_prepared_directory(
             prepared_root.rmdir()
         raise
     return destination, manifest
+
+
+def _replace_prepared_directory(source: Path, destination: Path) -> None:
+    """Retry transient Windows sharing violations while publishing prepared output.
+
+    Destination and source checks before retries reduce, but cannot eliminate, the
+    check-then-rename race with another process.
+    """
+    if sys.platform != "win32":
+        os.replace(source, destination)
+        return
+
+    for attempt in range(len(_WINDOWS_RENAME_DELAYS_SECONDS) + 1):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) != 5 or attempt == len(
+                _WINDOWS_RENAME_DELAYS_SECONDS
+            ):
+                raise
+            if destination.exists():
+                raise FileExistsError(
+                    f"Prepared output appeared during rename retry: {destination}"
+                ) from error
+            if not source.is_dir():
+                raise FileNotFoundError(
+                    f"Prepared staging directory disappeared during rename retry: {source}"
+                ) from error
+            time.sleep(_WINDOWS_RENAME_DELAYS_SECONDS[attempt])
+            if destination.exists():
+                raise FileExistsError(
+                    f"Prepared output appeared during rename retry: {destination}"
+                ) from error
+            if not source.is_dir():
+                raise FileNotFoundError(
+                    f"Prepared staging directory disappeared during rename retry: {source}"
+                ) from error
+
+
+def _rename_staged_directory(
+    source: Path, destination: Path, *, output_label: str = "Staged output"
+) -> None:
+    """Retry transient Windows sharing failures without changing rename semantics.
+
+    This keeps ``os.rename``'s destination behavior for callers that must not
+    replace an existing directory. Checks reduce, but do not eliminate, the
+    check-then-rename race on POSIX when another process creates an empty target.
+    """
+    if sys.platform != "win32":
+        os.rename(source, destination)
+        return
+
+    for attempt in range(len(_WINDOWS_RENAME_DELAYS_SECONDS) + 1):
+        try:
+            os.rename(source, destination)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) != 5 or attempt == len(
+                _WINDOWS_RENAME_DELAYS_SECONDS
+            ):
+                raise
+            if os.path.lexists(destination):
+                raise FileExistsError(
+                    f"{output_label} appeared during rename retry: {destination}"
+                ) from error
+            if not source.is_dir():
+                raise FileNotFoundError(
+                    f"{output_label} staging directory disappeared during rename retry: {source}"
+                ) from error
+            time.sleep(_WINDOWS_RENAME_DELAYS_SECONDS[attempt])
+            if os.path.lexists(destination):
+                raise FileExistsError(
+                    f"{output_label} appeared during rename retry: {destination}"
+                ) from error
+            if not source.is_dir():
+                raise FileNotFoundError(
+                    f"{output_label} staging directory disappeared during rename retry: {source}"
+                ) from error
+
+
+def _rename_prepared_directory(source: Path, destination: Path) -> None:
+    """Preserve the prepare-specific name and diagnostics for existing callers."""
+    _rename_staged_directory(source, destination, output_label="Prepared output")
 
 
 def _sha256(path: Path) -> str:

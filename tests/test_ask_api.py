@@ -108,6 +108,42 @@ def configure_app(
     settings.generation_cache_path = str(tmp_path / "cache.sqlite3")
 
 
+def test_api_uses_unified_default_fusion_strategy_for_long_lived_service(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict[str, object] = {}
+    settings = base_settings()
+    configure_app(monkeypatch, tmp_path, settings, FakeRetriever())
+
+    def build_service(*_args: object, **kwargs: object) -> FakeRetriever:
+        captured.update(kwargs)
+        return FakeRetriever()
+
+    monkeypatch.setattr(app_module, "MultiSourceRetrievalService", build_service)
+    with TestClient(app_module.app):
+        pass
+
+    assert captured["fusion_strategy"] == "unified_global_rrf"
+
+
+def test_api_keeps_hierarchical_fusion_strategy_selectable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict[str, object] = {}
+    settings = base_settings(retrieval_fusion_strategy="hierarchical_rrf")
+    configure_app(monkeypatch, tmp_path, settings, FakeRetriever())
+
+    def build_service(*_args: object, **kwargs: object) -> FakeRetriever:
+        captured.update(kwargs)
+        return FakeRetriever()
+
+    monkeypatch.setattr(app_module, "MultiSourceRetrievalService", build_service)
+    with TestClient(app_module.app):
+        pass
+
+    assert captured["fusion_strategy"] == "hierarchical_rrf"
+
+
 def base_settings(**overrides: object) -> SimpleNamespace:
     """Build only settings accessed by app startup and ask endpoint."""
     defaults: dict[str, object] = {
@@ -115,6 +151,7 @@ def base_settings(**overrides: object) -> SimpleNamespace:
         "qdrant_url": None,
         "embedding_model": "fixture",
         "reranker_model": "fixture",
+        "retrieval_fusion_strategy": "unified_global_rrf",
         "retrieval_strategy": "heading",
         "retrieval_dense_enabled": True,
         "retrieval_bm25_enabled": True,

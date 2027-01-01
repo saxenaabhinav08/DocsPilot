@@ -14,15 +14,22 @@ from docspilot.eval.dataset import (
     evidence_context,
     file_sha256,
     force_unverified_unanswerables_to_tuning,
+    load_dataset_header,
     load_jsonl,
     stratified_review_order,
     triage_status,
+    verify_finalized_manifest,
     write_counts,
     write_jsonl,
 )
 
 _SEALED_STATUS_VALUES = frozenset({"sealed", "final"})
 _PROVISIONAL_NOTICE = "provisional: not finalized, minimums not applied"
+_FINAL_DATASET_IMMUTABLE = (
+    "Finalized dataset versions are immutable; create a new dataset version for corrections. "
+    "For example, run `uv run docspilot eval-prepare --dataset-root evals/datasets "
+    "--rebuild-to evals/datasets/prepared/correction-v2`, then review and promote that new version."
+)
 
 
 def update_header_hashes(dataset_dir: Path) -> DatasetHeader:
@@ -93,7 +100,7 @@ def _dataset_is_sealed(dataset_dir: Path) -> bool:
             "current_minimums",
             "files",
         }
-        optional_manifest_fields = {"sealed", "finalized", "seal_hash", "status"}
+        optional_manifest_fields = {"sealed", "finalized", "seal_hash", "status", "extensions"}
         if (
             not required_manifest_fields.issubset(manifest)
             or not set(manifest).issubset(required_manifest_fields | optional_manifest_fields)
@@ -115,6 +122,7 @@ def _dataset_is_sealed(dataset_dir: Path) -> bool:
             or not _valid_prepare_counts(manifest.get("counts"))
             or not _valid_current_minimums(manifest.get("current_minimums"))
             or not _valid_prepare_files(manifest.get("files"))
+            or ("extensions" in manifest and not _valid_extension_history(manifest["extensions"]))
         ):
             return True
     try:
@@ -127,6 +135,8 @@ def _dataset_is_sealed(dataset_dir: Path) -> bool:
     except (OSError, json.JSONDecodeError):
         return True
     if not isinstance(header, dict):
+        return True
+    if header.get("schema_version") != "1.0":
         return True
     if _metadata_indicates_finalization(header):
         return True
@@ -334,6 +344,54 @@ def _valid_prepare_files(value: object) -> bool:
     )
 
 
+def _valid_extension_history(value: object) -> bool:
+    """Validate additive handwritten-intake provenance records in a provisional manifest."""
+    if not isinstance(value, list):
+        return False
+    required = {
+        "source_dataset_version",
+        "source_manifest_sha256",
+        "source_review_decisions_sha256",
+        "human_questions_sha256",
+        "question_count",
+        "candidate_count",
+        "accepted_count",
+        "dropped_counts",
+    }
+    for record in value:
+        if not isinstance(record, dict) or set(record) != required:
+            return False
+        if (
+            not isinstance(record["source_dataset_version"], str)
+            or not record["source_dataset_version"]
+        ):
+            return False
+        for key in (
+            "source_manifest_sha256",
+            "source_review_decisions_sha256",
+            "human_questions_sha256",
+        ):
+            digest = record[key]
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or any(character not in "0123456789abcdef" for character in digest)
+            ):
+                return False
+        if any(
+            not _is_nonnegative_int(record[key])
+            for key in ("question_count", "candidate_count", "accepted_count")
+        ):
+            return False
+        dropped = record["dropped_counts"]
+        if not isinstance(dropped, dict) or any(
+            not isinstance(name, str) or not _is_nonnegative_int(count)
+            for name, count in dropped.items()
+        ):
+            return False
+    return True
+
+
 def _valid_count_map(value: object) -> bool:
     """Return whether a map has string labels and nonnegative integer counts."""
     return isinstance(value, dict) and all(
@@ -500,7 +558,15 @@ def review_dataset(
     header_path = dataset_dir / "header.json"
     if not header_path.exists():
         raise FileNotFoundError("Dataset is not generated yet; run eval-generate first.")
-    header = DatasetHeader.model_validate_json(header_path.read_text(encoding="utf-8"))
+    try:
+        is_sealed = verify_finalized_manifest(dataset_dir)
+    except ValueError as error:
+        raise PermissionError(_FINAL_DATASET_IMMUTABLE) from error
+    if is_sealed:
+        raise PermissionError(_FINAL_DATASET_IMMUTABLE)
+    header = load_dataset_header(header_path)
+    if header.schema_version != "1.0":
+        raise ValueError("Schema-v2 review is disabled until Phase 2B")
     for filename, expected in header.files.items():
         actual = file_sha256(dataset_dir / filename)
         if actual != expected:
@@ -594,19 +660,56 @@ def review_tuning_only(
     reviewer: str,
     input_fn: Callable[[str], str] = input,
     output: Callable[[str], None] = print,
+    unanswerable_only: bool = False,
+    actor: str | None = None,
+    corpus_root: Path | None = None,
+    item_id: str | None = None,
 ) -> int:
-    """Review only tuning.jsonl items without ever accessing the sealed test split."""
+    """Review tuning items, optionally restricting the queue to unanswerables."""
     if not reviewer.strip():
         raise ValueError("Reviewer name must not be empty")
-    if _dataset_is_sealed(dataset_dir):
-        raise PermissionError(
-            "Dataset directory is sealed/final or lacks valid provisional metadata; "
-            "tuning-only review is refused. Pass --final to review a sealed dataset."
-        )
     header_path = dataset_dir / "header.json"
+    if _dataset_is_sealed(dataset_dir):
+        if not header_path.is_file() or (dataset_dir / "manifest.json").exists():
+            raise PermissionError(_FINAL_DATASET_IMMUTABLE)
+        try:
+            dispatch_header = json.loads(header_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise PermissionError(_FINAL_DATASET_IMMUTABLE) from error
+        if not isinstance(dispatch_header, dict) or dispatch_header.get("schema_version") != "2.0":
+            raise PermissionError(_FINAL_DATASET_IMMUTABLE)
+        if actor is None or not actor.strip():
+            raise ValueError("A non-empty --actor is required for schema-v2 review")
+        from docspilot.eval.review_v2 import interactive_review
+
+        summary = interactive_review(
+            dataset_dir,
+            actor=actor,
+            corpus_root=corpus_root or corpus_cache,
+            item_id=item_id,
+            input_fn=input_fn,
+            output=output,
+        )
+        return int(summary["verified"])
     if not header_path.exists():
         raise FileNotFoundError("Dataset is not generated yet; run eval-prepare first.")
     header_data = json.loads(header_path.read_text(encoding="utf-8"))
+    if isinstance(header_data, dict) and header_data.get("schema_version") == "2.0":
+        if (dataset_dir / "manifest.json").exists():
+            raise PermissionError(_FINAL_DATASET_IMMUTABLE)
+        if actor is None or not actor.strip():
+            raise ValueError("A non-empty --actor is required for schema-v2 review")
+        from docspilot.eval.review_v2 import interactive_review
+
+        summary = interactive_review(
+            dataset_dir,
+            actor=actor,
+            corpus_root=corpus_root or corpus_cache,
+            item_id=item_id,
+            input_fn=input_fn,
+            output=output,
+        )
+        return int(summary["verified"])
     optional_count_keys = (
         "counts",
         "split_counts",
@@ -642,15 +745,19 @@ def review_tuning_only(
     )
     checks_by_id = {str(check["id"]): check for check in checks}
     decided_ids = _decision_ids(dataset_dir)
-    order = [
+    undecided = [
         item
         for item in stratified_review_order(tuning_items, seed=header.seed)
         if item.id not in decided_ids
     ]
-    output(
+    order = [item for item in undecided if not item.answerable] if unanswerable_only else undecided
+    queue_message = (
         f"Review queue: {len(order)} unverified items (tuning only); queue order balances "
         "category, source, and answerability. Accept/edit verifies; reject removes; skip defers."
     )
+    if unanswerable_only:
+        queue_message += f" Omitted {len(undecided) - len(order)} other undecided items."
+    output(queue_message)
     index = 0
     while index < len(order):
         item = order[index]

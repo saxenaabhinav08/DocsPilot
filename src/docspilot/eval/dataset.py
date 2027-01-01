@@ -8,14 +8,19 @@ import math
 import random
 import re
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar, cast
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_serializer, model_validator
 
 from docspilot.ingest.models import Chunk
+
+if TYPE_CHECKING:
+    from docspilot.eval.corpus import PinnedCorpus
+    from docspilot.eval.manifest_v2 import ManifestV2
 
 Category = Literal[
     "factual_lookup",
@@ -26,8 +31,34 @@ Category = Literal[
     "version_specific",
     "unanswerable",
 ]
+QuestionTypeV2 = Literal[
+    "factual_lookup",
+    "how_to_multi_step",
+    "multi_chunk_synthesis",
+    "code_example_request",
+    "ambiguous",
+    "version_specific",
+]
+AnswerabilityClass = Literal["A", "B", "C", "D", "E", "F"]
+ExpectedBehavior = Literal[
+    "direct_grounded_answer",
+    "grounded_negative",
+    "qualified_answer",
+    "partial_with_uncertainty",
+    "evidence_based_abstention",
+    "clarification",
+]
 Split = Literal["tuning", "test"]
 Stratum = tuple[str, Category, bool]
+V2_CATEGORIES: tuple[QuestionTypeV2, ...] = (
+    "factual_lookup",
+    "how_to_multi_step",
+    "multi_chunk_synthesis",
+    "code_example_request",
+    "ambiguous",
+    "version_specific",
+)
+CLASSES_V2: tuple[AnswerabilityClass, ...] = ("A", "B", "C", "D", "E", "F")
 SPLITS: tuple[Split, ...] = ("tuning", "test")
 CATEGORIES: tuple[Category, ...] = (
     "factual_lookup",
@@ -39,6 +70,9 @@ CATEGORIES: tuple[Category, ...] = (
     "unanswerable",
 )
 SOURCES = ("fastapi", "pydantic")
+SUPPORTED_DATASET_SCHEMA_VERSIONS = frozenset({"1.0", "2.0"})
+ANSWERABILITY_POLICY_VERSION = "m4a-answerability-v1"
+SUPPORTED_ANSWERABILITY_POLICY_VERSIONS = frozenset({ANSWERABILITY_POLICY_VERSION})
 MIN_QUESTION_CHARS = 15
 MAX_QUESTION_CHARS = 500
 DUPLICATE_COSINE_THRESHOLD = 0.92
@@ -124,6 +158,99 @@ class DatasetItem(BaseModel):
         return self
 
 
+_V2_BEHAVIORS_BY_CLASS: dict[str, frozenset[tuple[str, bool]]] = {
+    "A": frozenset({("direct_grounded_answer", True)}),
+    "B": frozenset({("grounded_negative", True)}),
+    "C": frozenset({("qualified_answer", True), ("partial_with_uncertainty", False)}),
+    "D": frozenset({("evidence_based_abstention", False)}),
+    "E": frozenset({("clarification", True)}),
+}
+
+
+class DatasetItemV2(BaseModel):
+    """Question-type and answerability annotations for schema-v2 records."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    question: str
+    category: QuestionTypeV2 | None
+    answerability_class: AnswerabilityClass | None
+    expected_behavior: ExpectedBehavior | None
+    answerable: bool | None
+    legacy_answerable: bool | None = None
+    source: str
+    gold_evidence: list[GoldEvidence]
+    reference_answer: str
+    split: Split
+    verified: StrictBool = False
+    verified_by: str | None = None
+    verified_at: datetime | None = None
+    generated_with: GeneratedWith
+    corpus_version: str
+
+    @model_validator(mode="after")
+    def validate_semantic_pair(self) -> DatasetItemV2:
+        """Enforce the class/behavior mapping and reserve legacy labels for provisional data."""
+        answerability_class = self.answerability_class
+        if answerability_class is None:
+            if (
+                self.expected_behavior is not None
+                or self.answerable is not None
+                or self.legacy_answerable is None
+            ):
+                raise ValueError(
+                    "Unresolved v2 records require null behavior/answerable and "
+                    "a legacy_answerable value"
+                )
+            if self.verified:
+                raise ValueError("Unresolved v2 records cannot inherit verification")
+            return self
+
+        if answerability_class == "F":
+            if self.expected_behavior is not None or self.answerable is not None or self.verified:
+                raise ValueError(
+                    "Class F is provisional-only and cannot have behavior or verification"
+                )
+            return self
+
+        allowed = _V2_BEHAVIORS_BY_CLASS.get(answerability_class)
+        if allowed is None or (self.expected_behavior, self.answerable) not in allowed:
+            raise ValueError(
+                "V2 answerability class, expected behavior, and answerable label contradict"
+            )
+        if self.legacy_answerable is not None:
+            raise ValueError(
+                "legacy_answerable is provisional-only and forbidden on resolved v2 records"
+            )
+        if self.category is None:
+            raise ValueError("Resolved v2 records require a question-type category")
+        if answerability_class == "E" and self.category != "ambiguous":
+            raise ValueError("Class E is final-eligible only with category='ambiguous'")
+        return self
+
+    @model_serializer(mode="wrap")
+    def omit_empty_legacy_label(self, handler: Any) -> dict[str, Any]:
+        """Serialize the provisional-only legacy label only when it carries a value."""
+        data = handler(self)
+        if self.legacy_answerable is None:
+            data.pop("legacy_answerable", None)
+        return cast(dict[str, Any], data)
+
+
+def is_v2_final_eligible(item: DatasetItemV2) -> bool:
+    """Return whether the semantic annotation is eligible for v2 final validation."""
+    return item.answerability_class in {"A", "B", "C", "D"} or (
+        item.answerability_class == "E" and item.category == "ambiguous"
+    )
+
+
+def validate_v2_final_item(item: DatasetItemV2) -> None:
+    """Reject unresolved or class-F records from finalized schema-v2 datasets."""
+    if not is_v2_final_eligible(item):
+        raise ValueError("Schema-v2 item has unresolved or rejected answerability annotations")
+
+
 class CorpusPin(BaseModel):
     """Immutable source repository revision used to create data."""
 
@@ -149,6 +276,69 @@ class DatasetHeader(BaseModel):
     test_fraction: float
     corpora: dict[str, CorpusPin]
     files: dict[str, str]
+
+
+class DatasetHeaderV2(BaseModel):
+    """Schema-v2 dataset header with an explicit answerability policy version."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["2.0"]
+    answerability_policy_version: str
+    dataset_version: str
+    corpus_version: str
+    seed: int
+    test_fraction: float
+    corpora: dict[str, CorpusPin]
+    files: dict[str, str]
+
+    @model_validator(mode="after")
+    def validate_policy_version(self) -> DatasetHeaderV2:
+        """Reject answerability policies unknown to this implementation."""
+        if self.answerability_policy_version not in SUPPORTED_ANSWERABILITY_POLICY_VERSIONS:
+            raise ValueError(
+                f"Unsupported answerability policy version: {self.answerability_policy_version}"
+            )
+        return self
+
+
+DatasetRecord = DatasetItem | DatasetItemV2
+DatasetHeaderRecord = DatasetHeader | DatasetHeaderV2
+SplitRecord = TypeVar("SplitRecord", DatasetItem, DatasetItemV2)
+
+
+@dataclass(frozen=True)
+class StructuralFinalizedV2Split:
+    """A split whose complete artifact, lineage, seal, and ledger passed structural checks."""
+
+    manifest: ManifestV2
+    split: Split
+    items: tuple[DatasetItemV2, ...]
+
+
+@dataclass(frozen=True)
+class FullFinalizedV2Split:
+    """A split whose complete artifact also passed pinned-corpus evidence validation."""
+
+    manifest: ManifestV2
+    split: Split
+    items: tuple[DatasetItemV2, ...]
+
+
+def load_dataset_header(path: Path) -> DatasetHeaderRecord:
+    """Load a dataset header through its declared schema version."""
+    try:
+        raw: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Dataset header is unreadable or malformed: {path}") from error
+    if not isinstance(raw, dict):
+        raise ValueError("Dataset header must be a JSON object")
+    schema_version = raw.get("schema_version")
+    if schema_version == "1.0":
+        return DatasetHeader.model_validate(raw)
+    if schema_version == "2.0":
+        return DatasetHeaderV2.model_validate(raw)
+    raise ValueError(f"Unsupported dataset schema version: {schema_version!r}")
 
 
 class QuestionEmbedder(Protocol):
@@ -177,6 +367,23 @@ class DatasetCounts(TypedDict):
     unverified: int
     answerable: int
     unanswerable: int
+
+
+class DatasetV2Counts(TypedDict):
+    """V2 inventory with class-D unanswerables separated from class-C partial answers."""
+
+    schema_version: str
+    total: int
+    by_category: dict[str, int]
+    by_split: dict[str, int]
+    by_source: dict[str, int]
+    verified: int
+    unverified: int
+    answerable: int
+    unanswerable: int
+    unresolved_answerability: int
+    answerability_by_class: dict[str, int]
+    c_partial_with_uncertainty: int
 
 
 class CorpusSearcher(Protocol):
@@ -294,6 +501,28 @@ def make_item(
         split="tuning",
         generated_with=generated_with,
         corpus_version=corpus_version_value,
+    )
+
+
+def convert_v1_item_to_v2_provisional(item: DatasetItem) -> DatasetItemV2:
+    """Copy a v1 record into unresolved v2 form without carrying human verification."""
+    return DatasetItemV2(
+        id=item.id,
+        question=item.question,
+        category=cast(QuestionTypeV2, item.category) if item.answerable else None,
+        answerability_class=None,
+        expected_behavior=None,
+        answerable=None,
+        legacy_answerable=item.answerable,
+        source=item.source,
+        gold_evidence=[evidence.model_copy(deep=True) for evidence in item.gold_evidence],
+        reference_answer=item.reference_answer,
+        split="tuning",
+        verified=False,
+        verified_by=None,
+        verified_at=None,
+        generated_with=item.generated_with.model_copy(deep=True),
+        corpus_version=item.corpus_version,
     )
 
 
@@ -626,9 +855,13 @@ def item_matches_chunk(item: DatasetItem, chunk: Chunk) -> bool:
 
 
 def split_by_section(
-    items: Sequence[DatasetItem], *, seed: int, test_fraction: float = 0.3
-) -> list[DatasetItem]:
-    """Assign complete source-document sections to stratified tuning/test splits."""
+    items: Sequence[SplitRecord],
+    *,
+    seed: int,
+    test_fraction: float = 0.3,
+    test_group_eligible: Callable[[Sequence[SplitRecord]], bool] | None = None,
+) -> list[SplitRecord]:
+    """Assign whole document groups to splits, optionally restricting test-eligible groups."""
     if not 0 < test_fraction < 1:
         raise ValueError("test_fraction must be between zero and one")
     parent: dict[tuple[str, str, tuple[str, ...]], tuple[str, str, tuple[str, ...]]] = {}
@@ -657,19 +890,20 @@ def split_by_section(
             )
         )
         if not keys:
-            keys = ((item.source, f"unanswerable:{item.id}", ()),)
+            label = "unanswerable" if isinstance(item, DatasetItem) else "no-evidence"
+            keys = ((item.source, f"{label}:{item.id}", ()),)
         for key in keys:
             find(key)
         for key in keys[1:]:
             union(keys[0], key)
         item_sections[item.id] = keys
-    groups: dict[tuple[str, str, tuple[str, ...]], list[DatasetItem]] = defaultdict(list)
+    groups: dict[tuple[str, str, tuple[str, ...]], list[SplitRecord]] = defaultdict(list)
     for item in items:
         groups[find(item_sections[item.id][0])].append(item)
     if len(groups) < 2:
         return [item.model_copy(update={"split": "tuning"}) for item in items]
 
-    strata_counts: Counter[tuple[str, Category]] = Counter(
+    strata_counts: Counter[tuple[str, str | None]] = Counter(
         (item.source, item.category) for item in items
     )
     targets = {
@@ -677,15 +911,21 @@ def split_by_section(
         for stratum, count in strata_counts.items()
     }
     rng = random.Random(seed)
-    group_entries = list(groups.items())
+    group_entries = [
+        (key, group)
+        for key, group in groups.items()
+        if test_group_eligible is None or test_group_eligible(group)
+    ]
+    if not group_entries:
+        return [item.model_copy(update={"split": "tuning"}) for item in items]
     rng.shuffle(group_entries)
-    target_total = max(1, round(len(items) * test_fraction), sum(targets.values()))
+    target_total = section_split_target_size(items, test_fraction=test_fraction)
     assigned: set[tuple[str, str, tuple[str, ...]]] = set()
-    test_counts: Counter[tuple[str, Category]] = Counter()
+    test_counts: Counter[tuple[str, str | None]] = Counter()
     test_total = 0
     while group_entries and test_total < target_total:
         candidates: list[
-            tuple[float, int, tuple[str, str, tuple[str, ...]], list[DatasetItem]]
+            tuple[float, int, tuple[str, str, tuple[str, ...]], list[SplitRecord]]
         ] = []
         for key, group in group_entries:
             group_strata = Counter((item.source, item.category) for item in group)
@@ -708,11 +948,30 @@ def split_by_section(
 
     if not assigned:
         assigned.add(group_entries[0][0])
-    result: list[DatasetItem] = []
+    result: list[SplitRecord] = []
     for key, group in groups.items():
         split: Split = "test" if key in assigned else "tuning"
         result.extend(item.model_copy(update={"split": split}) for item in group)
     return result
+
+
+def section_split_target_size(items: Sequence[SplitRecord], *, test_fraction: float) -> int:
+    """Return the target count used by the deterministic section splitter.
+
+    The target is the larger of the rounded overall target and the sum of rounded
+    per-source/category targets. It is a target, not a permitted tolerance.
+    """
+    if not 0 < test_fraction < 1:
+        raise ValueError("test_fraction must be between zero and one")
+    if not items:
+        return 0
+    strata_counts: Counter[tuple[str, str | None]] = Counter(
+        (item.source, item.category) for item in items
+    )
+    stratum_target = sum(
+        max(1, round(count * test_fraction)) if count > 1 else 0 for count in strata_counts.values()
+    )
+    return max(1, round(len(items) * test_fraction), stratum_target)
 
 
 def stratified_review_order(items: Sequence[DatasetItem], *, seed: int = 42) -> list[DatasetItem]:
@@ -762,32 +1021,426 @@ def load_jsonl(path: Path, *, final: bool = False) -> list[DatasetItem]:
         raise PermissionError("The sealed test split requires the explicit --final flag.")
     if not path.exists():
         return []
+    return _load_v1_jsonl_bytes(path.read_bytes(), path=path)
+
+
+def _load_v1_jsonl_bytes(data: bytes, *, path: Path) -> list[DatasetItem]:
+    """Parse v1 records from the exact bytes held by the caller."""
     items: list[DatasetItem] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line_number, line in enumerate(data.decode("utf-8").splitlines(), start=1):
         if not line:
             continue
         raw = json.loads(line)
         if isinstance(raw, dict):
+            if "answerability_class" in raw or "expected_behavior" in raw:
+                raise ValueError(
+                    "record schema version mismatch: v2 record found in v1 JSONL; "
+                    f"use the dataset header version dispatcher ({path}:{line_number})"
+                )
             # Only JSON boolean true from a human-reviewed file is recognized as verified.
             raw["verified"] = raw.get("verified") is True
         items.append(DatasetItem.model_validate(raw))
     return items
 
 
-def load_split(dataset_dir: Path, split: Split, *, final: bool = False) -> list[DatasetItem]:
-    """Load one split, keeping the test split sealed unless explicitly authorized."""
-    if split == "test" and not final:
+def load_versioned_jsonl(
+    path: Path, *, schema_version: str, final: bool = False
+) -> list[DatasetRecord]:
+    """Load records with an explicit header-selected schema and record-shape check."""
+    if schema_version not in SUPPORTED_DATASET_SCHEMA_VERSIONS:
+        raise ValueError(f"Unsupported dataset schema version: {schema_version!r}")
+    if schema_version == "1.0":
+        return cast(list[DatasetRecord], load_jsonl(path, final=final))
+    if path.name == "test.jsonl" and not final:
         raise PermissionError("The sealed test split requires the explicit --final flag.")
-    header_path = dataset_dir / "header.json"
-    if not header_path.exists():
-        raise FileNotFoundError(f"Dataset header is missing: {header_path}")
-    header = DatasetHeader.model_validate_json(header_path.read_text(encoding="utf-8"))
+    if not path.exists():
+        return []
+    return _load_versioned_jsonl_bytes(path.read_bytes(), path=path)
+
+
+def _load_versioned_jsonl_bytes(data: bytes, *, path: Path) -> list[DatasetRecord]:
+    """Parse records from bytes already checked against a versioned header hash."""
+    items: list[DatasetRecord] = []
+    required_v2_fields = {"answerability_class", "expected_behavior", "answerable"}
+    for line_number, line in enumerate(data.decode("utf-8").splitlines(), start=1):
+        if not line:
+            continue
+        raw = json.loads(line)
+        if not isinstance(raw, dict) or not required_v2_fields.issubset(raw):
+            raise ValueError(
+                "record schema version mismatch: schema 2.0 requires v2 fields "
+                f"in {path}:{line_number}"
+            )
+        items.append(DatasetItemV2.model_validate(raw))
+    return items
+
+
+def _contains_v2_artifacts(dataset_dir: Path) -> bool:
+    """Detect schema-v2 markers before a v1 or legacy loader reads records."""
+
+    def no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate metadata key: {key}")
+            result[key] = value
+        return result
+
+    for name in ("ledger", "conversion_provenance.json"):
+        marker = dataset_dir / name
+        try:
+            if marker.exists() or marker.is_symlink():
+                return True
+        except OSError:
+            return True
+    for name in ("header.json", "manifest.json"):
+        marker = dataset_dir / name
+        try:
+            if marker.is_symlink():
+                return True
+            if not marker.is_file():
+                continue
+            raw: object = json.loads(marker.read_bytes(), object_pairs_hook=no_duplicate_keys)
+        except (OSError, ValueError):
+            return True
+        if isinstance(raw, dict) and (
+            raw.get("schema_version") == "2.0"
+            or raw.get("manifest_version") == "2.0"
+            or "answerability_policy_version" in raw
+            or "ledger_event_count" in raw
+        ):
+            return True
+    return False
+
+
+def _load_finalized_v2_items(
+    dataset_dir: Path,
+    split: Split,
+    *,
+    corpus: PinnedCorpus | None,
+    full_validation: bool,
+) -> tuple[ManifestV2, tuple[DatasetItemV2, ...]]:
+    """Validate the complete artifact, then parse the requested split from verified bytes."""
+    from docspilot.eval.manifest_v2 import verify_finalized_v2_artifact
+
+    verified = verify_finalized_v2_artifact(
+        dataset_dir, corpus=corpus, require_full_evidence=full_validation
+    )
+    items = verified.tuning_items if split == "tuning" else verified.test_items
+    return verified.manifest, items
+
+
+def load_finalized_v2_structural(dataset_dir: Path, split: Split) -> StructuralFinalizedV2Split:
+    """Load one finalized v2 split after self-contained structural and ledger validation."""
+    manifest, items = _load_finalized_v2_items(
+        dataset_dir, split, corpus=None, full_validation=False
+    )
+    return StructuralFinalizedV2Split(manifest, split, items)
+
+
+def load_finalized_v2_full(
+    dataset_dir: Path, split: Split, *, corpus: PinnedCorpus
+) -> FullFinalizedV2Split:
+    """Load one finalized v2 split after full validation against a local pinned corpus."""
+    manifest, items = _load_finalized_v2_items(
+        dataset_dir, split, corpus=corpus, full_validation=True
+    )
+    return FullFinalizedV2Split(manifest, split, items)
+
+
+def load_versioned_split(
+    dataset_dir: Path,
+    split: Split,
+    *,
+    final: bool = False,
+    validation_level: Literal["structural", "full"] | None = None,
+    corpus: PinnedCorpus | None = None,
+) -> list[DatasetRecord] | StructuralFinalizedV2Split | FullFinalizedV2Split:
+    """Dispatch provisional v1/v2 or explicitly validated finalized v2 split reads."""
+    header = load_dataset_header(dataset_dir / "header.json")
+    if header.schema_version == "1.0":
+        if _contains_v2_artifacts(dataset_dir):
+            raise ValueError(
+                "manifest/header metadata or schema-v2 artifacts prevent schema-v1 loading"
+            )
+        if validation_level is not None or corpus is not None:
+            raise ValueError("Validation levels and corpus are only valid for finalized schema-v2")
+        return cast(list[DatasetRecord], load_split(dataset_dir, split, final=final))
+    if final:
+        if validation_level == "structural":
+            if corpus is not None:
+                raise ValueError("Structural validation does not accept a corpus")
+            return load_finalized_v2_structural(dataset_dir, split)
+        if validation_level == "full":
+            if corpus is None:
+                raise ValueError("Full evidence validation requires the locally pinned corpus")
+            return load_finalized_v2_full(dataset_dir, split, corpus=corpus)
+        raise ValueError(
+            "Finalized schema-v2 loading requires validation_level='structural' or 'full'"
+        )
+    if validation_level is not None or corpus is not None:
+        raise ValueError("Validation levels and corpus are only valid for finalized schema-v2")
+    if (dataset_dir / "manifest.json").exists():
+        raise ValueError("Manifest-bearing schema-v2 data requires explicit finalized loading")
+    if split == "test":
+        raise PermissionError("The sealed test split requires the explicit --final flag.")
     filename = f"{split}.jsonl"
     path = dataset_dir / filename
     expected = header.files.get(filename)
-    if expected is None or file_sha256(path) != expected:
+    if expected is None or not path.is_file():
+        raise ValueError(f"Dataset hash mismatch for {filename}; restore the file.")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Dataset hash mismatch for {filename}; restore the file.")
+    return _load_versioned_jsonl_bytes(data, path=path)
+
+
+def load_split(
+    dataset_dir: Path,
+    split: Split,
+    *,
+    final: bool = False,
+    allow_unsealed_legacy: bool = False,
+) -> list[DatasetItem]:
+    """Load a split; final data requires a valid seal unless legacy mode is explicit."""
+    if _contains_v2_artifacts(dataset_dir):
+        raise ValueError(
+            "manifest/header metadata or schema-v2 artifacts prevent schema-v1 loading"
+        )
+    if split == "test" and not final:
+        raise PermissionError("The sealed test split requires the explicit --final flag.")
+    manifest_path = dataset_dir / "manifest.json"
+    try:
+        sealed = verify_finalized_manifest(dataset_dir)
+    except ValueError as error:
+        raise ValueError(f"Final dataset manifest verification failed: {error}") from error
+    if final and not sealed and (not allow_unsealed_legacy or manifest_path.exists()):
+        raise ValueError(
+            "Strict final loading requires a valid finalized manifest and seal; "
+            "allow_unsealed_legacy=True is permitted only when manifest.json is missing."
+        )
+    header_path = dataset_dir / "header.json"
+    if not header_path.exists():
+        raise FileNotFoundError(f"Dataset header is missing: {header_path}")
+    header = load_dataset_header(header_path)
+    if header.schema_version != "1.0":
+        raise ValueError("Schema-v2 provisional data must use load_versioned_split")
+    filename = f"{split}.jsonl"
+    path = dataset_dir / filename
+    expected = header.files.get(filename)
+    if expected is None or not path.is_file():
         raise ValueError(f"Dataset hash mismatch for {filename}; restore the sealed file.")
-    return load_jsonl(path, final=final)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Dataset hash mismatch for {filename}; restore the sealed file.")
+    return _load_v1_jsonl_bytes(data, path=path)
+
+
+def has_finalization_markers(dataset_dir: Path) -> bool:
+    """Return whether a destination contains final-shaped artifacts that must be preserved."""
+    marker_names = ("manifest.json", "header.json", "test.jsonl")
+    try:
+        return any((dataset_dir / name).exists() for name in marker_names)
+    except OSError:
+        return True
+
+
+def canonical_json_bytes(value: object) -> bytes:
+    """Serialize JSON deterministically for fingerprints and seals."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+def calculate_seal_hash(manifest: Mapping[str, object]) -> str:
+    """Hash finalized manifest metadata while excluding its self-referential seal field."""
+    payload = {key: value for key, value in manifest.items() if key != "seal_hash"}
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def verify_finalized_manifest(dataset_dir: Path) -> bool:
+    """Validate a finalized manifest and report whether the dataset is sealed."""
+    manifest_path = dataset_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return False
+    try:
+        manifest_value = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError("Final dataset manifest is unreadable or malformed") from error
+    if not isinstance(manifest_value, dict):
+        raise ValueError("Final dataset manifest must be a JSON object")
+    is_final = (
+        manifest_value.get("manifest_type") == "finalized"
+        or manifest_value.get("sealed") is True
+        or manifest_value.get("finalized") is True
+        or manifest_value.get("status") in ("sealed", "final")
+    )
+    if not is_final:
+        if any(
+            key in manifest_value
+            for key in (
+                "seal_hash",
+                "manifest_type",
+                "status",
+                "source_fingerprint",
+                "source_files",
+                "source_review_decision_fingerprint",
+                "verification_counts",
+                "exclusions",
+                "split",
+            )
+        ):
+            raise ValueError("Dataset manifest has unrecognized finalization metadata")
+        return False
+    required = {
+        "manifest_version",
+        "manifest_type",
+        "status",
+        "sealed",
+        "finalized",
+        "dataset_version",
+        "source_fingerprint",
+        "source_files",
+        "source_review_decision_fingerprint",
+        "source_review_decision_count",
+        "review",
+        "counts",
+        "verification_counts",
+        "exclusions",
+        "split",
+        "files",
+        "seal_hash",
+    }
+    if (
+        not required.issubset(manifest_value)
+        or manifest_value.get("manifest_version") != "1.0"
+        or manifest_value.get("manifest_type") != "finalized"
+        or manifest_value.get("status") != "sealed"
+        or manifest_value.get("sealed") is not True
+        or manifest_value.get("finalized") is not True
+        or not isinstance(manifest_value.get("files"), dict)
+        or not isinstance(manifest_value.get("seal_hash"), str)
+    ):
+        raise ValueError("Final dataset manifest metadata is incomplete or unrecognized")
+    if calculate_seal_hash(manifest_value) != manifest_value["seal_hash"]:
+        raise ValueError("Final dataset manifest seal hash mismatch")
+    source_files = manifest_value.get("source_files")
+    if (
+        not isinstance(source_files, dict)
+        or any(
+            not isinstance(name, str) or not isinstance(digest, str) or len(digest) != 64
+            for name, digest in source_files.items()
+        )
+        or hashlib.sha256(canonical_json_bytes(source_files)).hexdigest()
+        != manifest_value.get("source_fingerprint")
+        or source_files.get("review_decisions.jsonl")
+        != manifest_value.get("source_review_decision_fingerprint")
+    ):
+        raise ValueError("Final dataset source fingerprint metadata is invalid")
+    file_hashes = manifest_value["files"]
+    assert isinstance(file_hashes, dict)
+    expected_names = set(file_hashes)
+    if not {"tuning.jsonl", "test.jsonl", "header.json", "counts.json"}.issubset(expected_names):
+        raise ValueError("Final dataset manifest is missing required file hashes")
+    actual_names = {path.name for path in dataset_dir.iterdir()}
+    if actual_names != expected_names | {"manifest.json"} or any(
+        not (dataset_dir / name).is_file() for name in actual_names
+    ):
+        raise ValueError("Final dataset directory contents do not match its manifest")
+    for name, expected_hash in file_hashes.items():
+        if (
+            not isinstance(name, str)
+            or Path(name).name != name
+            or name in {"", ".", "..", "manifest.json"}
+            or not isinstance(expected_hash, str)
+            or len(expected_hash) != 64
+        ):
+            raise ValueError("Final dataset manifest contains an invalid file entry")
+        path = dataset_dir / name
+        try:
+            actual_hash = file_sha256(path)
+        except OSError as error:
+            raise ValueError(f"Final dataset file is missing: {name}") from error
+        if actual_hash != expected_hash:
+            raise ValueError(f"Final dataset file hash mismatch: {name}")
+    try:
+        header = DatasetHeader.model_validate_json((dataset_dir / "header.json").read_text())
+    except (OSError, ValueError) as error:
+        raise ValueError("Final dataset header is invalid") from error
+    if header.schema_version != "1.0":
+        raise ValueError(f"Unsupported dataset schema version: {header.schema_version}")
+    if header.dataset_version != manifest_value.get("dataset_version"):
+        raise ValueError("Final dataset version does not match its manifest")
+    for filename in ("tuning.jsonl", "test.jsonl"):
+        if header.files.get(filename) != file_hashes.get(filename):
+            raise ValueError(f"Final dataset header hash mismatch: {filename}")
+    tuning = load_jsonl(dataset_dir / "tuning.jsonl")
+    test = load_jsonl(dataset_dir / "test.jsonl", final=True)
+    all_items = [*tuning, *test]
+    if not tuning or not test:
+        raise ValueError("Final dataset must have nonempty tuning and test splits")
+    if any(item.split != "tuning" for item in tuning) or any(item.split != "test" for item in test):
+        raise ValueError("Final dataset item split labels do not match their files")
+    if any(not item.verified for item in test):
+        raise ValueError("Final dataset test split contains an unverified item")
+    ids = [item.id for item in all_items]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Final dataset contains duplicate item IDs")
+    _validate_section_isolation(tuning, test)
+    if manifest_value.get("counts") != count_items(all_items):
+        raise ValueError("Final dataset counts do not match its item files")
+    try:
+        counts_file = json.loads((dataset_dir / "counts.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError("Final dataset counts file is invalid") from error
+    if counts_file != manifest_value["counts"]:
+        raise ValueError("Final dataset counts file does not match its manifest")
+    review_metadata = manifest_value.get("review")
+    decision_path = dataset_dir / "review_decisions.jsonl"
+    decision_bytes = decision_path.read_bytes() if decision_path.is_file() else b""
+    decision_lines = [line for line in decision_bytes.splitlines() if line.strip()]
+    if (
+        not isinstance(review_metadata, dict)
+        or review_metadata.get("decision_fingerprint") != hashlib.sha256(decision_bytes).hexdigest()
+        or review_metadata.get("decision_count") != len(decision_lines)
+    ):
+        raise ValueError("Final dataset review metadata does not match its decision log")
+    verification = manifest_value.get("verification_counts")
+    expected_verification = {
+        "verified": sum(item.verified for item in all_items),
+        "unverified": sum(not item.verified for item in all_items),
+        "verified_answerable": sum(item.verified and item.answerable for item in all_items),
+        "verified_unanswerable": sum(item.verified and not item.answerable for item in all_items),
+    }
+    if verification != expected_verification:
+        raise ValueError("Final dataset verification counts do not match its item files")
+    split_metadata = manifest_value.get("split")
+    if (
+        not isinstance(split_metadata, dict)
+        or split_metadata.get("seed") != header.seed
+        or split_metadata.get("tuning_count") != len(tuning)
+        or split_metadata.get("test_count") != len(test)
+        or split_metadata.get("actual_test_fraction") != len(test) / len(all_items)
+    ):
+        raise ValueError("Final dataset split metadata does not match its item files")
+    return True
+
+
+def _validate_section_isolation(tuning: Sequence[DatasetItem], test: Sequence[DatasetItem]) -> None:
+    """Reject shared evidence section groups across finalized splits."""
+    section_splits: dict[tuple[str, str, tuple[str, ...]], set[str]] = defaultdict(set)
+    for split_name, items in (("tuning", tuning), ("test", test)):
+        for item in items:
+            sections = {
+                (evidence.source, evidence.url, tuple(evidence.heading_path))
+                for evidence in item.gold_evidence
+            }
+            if not sections:
+                sections = {(item.source, f"unanswerable:{item.id}", ())}
+            for section in sections:
+                section_splits[section].add(split_name)
+    if any(len(splits) > 1 for splits in section_splits.values()):
+        raise ValueError("Final dataset has source-document section leakage across splits")
 
 
 def file_sha256(path: Path) -> str:
@@ -803,24 +1456,60 @@ def write_jsonl(path: Path, items: Sequence[DatasetItem]) -> None:
     temporary.replace(path)
 
 
-def count_items(items: Sequence[DatasetItem]) -> DatasetCounts:
-    """Generate category, split, source, and verification counts from loaded items."""
-    category_counts = Counter(item.category for item in items)
-    split_counts = Counter(item.split for item in items)
-    source_counts = Counter(item.source for item in items)
+def count_items(items: Sequence[DatasetRecord]) -> DatasetCounts | DatasetV2Counts:
+    """Count records using the category and answerability semantics of their schema."""
+    if any(isinstance(item, DatasetItemV2) for item in items):
+        if not all(isinstance(item, DatasetItemV2) for item in items):
+            raise ValueError("Dataset statistics cannot mix schema-v1 and schema-v2 records")
+        return count_v2_items([item for item in items if isinstance(item, DatasetItemV2)])
+    v1_items = [item for item in items if isinstance(item, DatasetItem)]
+    category_counts = Counter(item.category for item in v1_items)
+    split_counts = Counter(item.split for item in v1_items)
+    source_counts = Counter(item.source for item in v1_items)
     return {
-        "total": len(items),
+        "total": len(v1_items),
         "by_category": {category: category_counts[category] for category in CATEGORIES},
         "by_split": {split: split_counts[split] for split in SPLITS},
         "by_source": {source: source_counts[source] for source in SOURCES},
-        "verified": sum(item.verified for item in items),
-        "unverified": sum(not item.verified for item in items),
-        "answerable": sum(item.answerable for item in items),
-        "unanswerable": sum(not item.answerable for item in items),
+        "verified": sum(item.verified for item in v1_items),
+        "unverified": sum(not item.verified for item in v1_items),
+        "answerable": sum(item.answerable for item in v1_items),
+        "unanswerable": sum(not item.answerable for item in v1_items),
     }
 
 
-def write_counts(dataset_dir: Path, items: Sequence[DatasetItem]) -> DatasetCounts:
+def count_v2_items(items: Sequence[DatasetItemV2]) -> DatasetV2Counts:
+    """Count v2 categories and count only class D as SPEC-unanswerable."""
+    by_category: dict[str, int] = {category: 0 for category in V2_CATEGORIES}
+    by_category["unresolved"] = 0
+    for item in items:
+        by_category[item.category if item.category is not None else "unresolved"] += 1
+    class_counts: dict[str, int] = {answerability_class: 0 for answerability_class in CLASSES_V2}
+    class_counts["unresolved"] = 0
+    for item in items:
+        class_counts[item.answerability_class or "unresolved"] += 1
+    return {
+        "schema_version": "2.0",
+        "total": len(items),
+        "by_category": by_category,
+        "by_split": {split: sum(item.split == split for item in items) for split in SPLITS},
+        "by_source": {source: sum(item.source == source for item in items) for source in SOURCES},
+        "verified": sum(item.verified for item in items),
+        "unverified": sum(not item.verified for item in items),
+        "answerable": sum(item.answerable is True for item in items),
+        "unanswerable": sum(item.answerability_class == "D" for item in items),
+        "unresolved_answerability": sum(item.answerable is None for item in items),
+        "answerability_by_class": class_counts,
+        "c_partial_with_uncertainty": sum(
+            item.answerability_class == "C" and item.expected_behavior == "partial_with_uncertainty"
+            for item in items
+        ),
+    }
+
+
+def write_counts(
+    dataset_dir: Path, items: Sequence[DatasetRecord]
+) -> DatasetCounts | DatasetV2Counts:
     """Write a generated counts report based only on dataset files."""
     counts = count_items(items)
     (dataset_dir / "counts.json").write_text(

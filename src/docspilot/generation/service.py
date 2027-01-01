@@ -21,6 +21,7 @@ from docspilot.generation.providers import (
     GenerationRequest,
     GenerationTruncationError,
     Generator,
+    ProviderBudgetExhausted,
     ProviderChunk,
 )
 from docspilot.retrieval.models import RetrievalResult
@@ -51,6 +52,9 @@ async def answer_events(
     context = build_context(retrieval, context_token_budget)
     retrieval_seconds = retrieval.timings.get("retrieve", time.perf_counter() - retrieval_started)
     yield sse_event("sources", _sources_payload(context, retrieval))
+    budget = getattr(generator, "attempt_budget", None)
+    if budget is not None:
+        await budget.record_logical_request()
     if not context.citations:
         yield sse_event("refusal", {"message": "I couldn't find this in the docs."})
         yield sse_event(
@@ -96,6 +100,8 @@ async def answer_events(
     if cached_attempt is not None:
         attempts = [cached_attempt[0]]
     cache_hit = cached_attempt is not None
+    if cache_hit and budget is not None:
+        await budget.record_cache_hit()
     cache_key = ""
     for attempt_index, candidate in enumerate(attempts):
         generator = candidate
@@ -162,6 +168,16 @@ async def answer_events(
                         yield sse_event("token", {"text": unvalidated_prefix})
             break
         except Exception as error:
+            if isinstance(error, ProviderBudgetExhausted):
+                yield sse_event(
+                    "budget_exhausted",
+                    {
+                        "message": (
+                            "Generation evaluation stopped: provider attempt budget exhausted."
+                        )
+                    },
+                )
+                return
             if isinstance(error, GenerationTruncationError):
                 logger.warning(
                     "generation_truncated",

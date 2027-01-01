@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .data/
 .venv/
 __pycache__/
@@ -11,5 +13,19 @@ build/
 *.egg-info/
 .idea/
 .vscode/
-
 .env.backup
+/logs/
+*.log
+
+# Generated evaluation artifacts; retain only tracked directory placeholders and metadata.
+/evals/datasets/*
+!/evals/datasets/.gitkeep
+!/evals/datasets/corpus-pins.yaml
+!/evals/datasets/counts.json
+/evals/reports/*
+!/evals/reports/.gitkeep
+/evals/diagnostics/
+/evals/experiments/*
+!/evals/experiments/.gitkeep
+/evals/metrics/*
+!/evals/metrics/.gitkeep

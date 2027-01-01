@@ -268,10 +268,50 @@ def test_test_split_loader_requires_final_and_checks_file_hash(tmp_path) -> None
         load_split(tmp_path, "test")
     with pytest.raises(PermissionError, match="--final"):
         load_jsonl(tmp_path / "test.jsonl")
-    assert load_split(tmp_path, "test", final=True) == [item]
+    with pytest.raises(ValueError, match="manifest"):
+        load_split(tmp_path, "test", final=True)
+    assert load_split(tmp_path, "test", final=True, allow_unsealed_legacy=True) == [item]
     (tmp_path / "test.jsonl").write_text("tampered\n", encoding="utf-8")
     with pytest.raises(ValueError, match="hash mismatch"):
+        load_split(tmp_path, "test", final=True, allow_unsealed_legacy=True)
+
+
+def test_strict_final_loader_rejects_missing_manifest_but_explicit_legacy_loads(
+    tmp_path: Path,
+) -> None:
+    """Manifestless final data requires an explicit legacy opt-in."""
+    item = make_item_for().model_copy(update={"split": "test"})
+    from docspilot.eval.dataset import CorpusPin, DatasetHeader, file_sha256, write_jsonl
+
+    write_jsonl(tmp_path / "test.jsonl", [item])
+    pin = CorpusPin(
+        repo="https://example/repo.git",
+        docs_path="docs",
+        base_url="https://docs.example",
+        version="v1",
+        license="MIT",
+        commit="a" * 40,
+    )
+    header = DatasetHeader(
+        schema_version="1.0",
+        dataset_version="legacy-1",
+        corpus_version="fixture-corpus",
+        seed=42,
+        test_fraction=0.3,
+        corpora={"fastapi": pin},
+        files={"test.jsonl": file_sha256(tmp_path / "test.jsonl")},
+    )
+    (tmp_path / "header.json").write_text(header.model_dump_json(), encoding="utf-8")
+    with pytest.raises(ValueError, match="manifest"):
         load_split(tmp_path, "test", final=True)
+    assert load_split(tmp_path, "test", final=True, allow_unsealed_legacy=True) == [item]
+
+
+def test_legacy_opt_in_never_bypasses_present_invalid_manifest(tmp_path: Path) -> None:
+    """Legacy mode applies only when the manifest is absent."""
+    (tmp_path / "manifest.json").write_text("{broken", encoding="utf-8")
+    with pytest.raises(ValueError, match="manifest"):
+        load_split(tmp_path, "test", final=True, allow_unsealed_legacy=True)
 
 
 def test_document_span_matching_works_with_all_three_chunkers() -> None:

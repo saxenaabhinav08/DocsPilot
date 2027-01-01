@@ -49,6 +49,58 @@ create another review copy while preserving existing review decisions. Review a 
 `eval-review --tuning-only --dataset-dir <prepared-dir>` (the prepared path is required; it does
 not default to the official dataset root).
 
+After reviewing a prepared directory, this command makes a read-only promotion plan:
+
+```powershell
+uv run docspilot eval-promote --source-dir evals/datasets/prepared/<prepared-version> --output-dir evals/datasets/<dataset-version> --dataset-version <dataset-version> --seed 42
+```
+
+The plan reports counts before and after exclusions, threshold failures, and the section-safe
+realized split. It always excludes candidate `9c3c8721ccc37b35b4dc` because its saved reference
+answer contains claims unsupported by its evidence; use repeatable `--exclude-id <item-id>` for
+additional exclusions. The command publishes nothing unless `--apply` is supplied. Publication
+requires at least 200 eligible items, 60 total human-verified items, and 40 human-verified
+unanswerable items. Every item in test must be verified, and connected evidence sections stay
+together. If those constraints leave no test items, promotion is refused. Output is written to a
+new directory; the source review copy is retained. The final manifest seals output file hashes and
+records source and decision provenance. Its seal uses SHA-256 over canonical manifest JSON with
+the `seal_hash` field omitted.
+
+## Answerability schema v2 (provisional only)
+
+Schema v1 remains the default for generation, prepare, and review. Schema v2 separates the
+question type category from the answerability class, expected behavior, and derived `answerable`
+label. Its supported policy is recorded in the v2 header as `answerability_policy_version`.
+Class E with category `ambiguous` and behavior `clarification` is eligible and derives
+`answerable=true`; E with another category is invalid. Class F has no behavior and is never
+final-eligible. Converted v1 records remain unresolved, retain their prior boolean only as the
+provisional `legacy_answerable` field, reset verification/reviewer data, and remain in tuning.
+The original v1 record is the provenance reference for any future v2 annotation.
+
+For v2 inventory, only class D (`evidence_based_abstention`) counts toward the SPEC's 40+
+unanswerable questions; class-C `partial_with_uncertainty` is reported separately. Current
+v1 promotion still counts every `answerable=false` record. Schema-v2 planning counts class D
+separately and resolves effective verification through ledger replay. V2 publication and final
+loading remain disabled until manifest-v2 and strict finalized loading are implemented. The v1
+manifest schema and canonical seal remain unchanged.
+
+Schema-v2 promotion planning uses current validated ledger replay for effective verification and
+reports the ledger identity, policy version, section-safe split, Class D counts, and exposure from
+the previously exposed test cohort. Its 30% target follows the existing promotion splitter; no
+permitted tolerance or minimum test size is specified, so the planner reports the deviation without
+inventing a pass threshold. A planned v2 split is labeled `exposed_validation`, not a blind holdout.
+V2 publication remains disabled until manifest-v2 and strict finalized loading are ready.
+
+### Phase 2B Stage 1 annotation ledger
+
+Schema-v2 annotation history is represented by a standalone, versioned hash-chained ledger. A
+verification event binds to both the semantic revision fingerprint and the current revision event;
+historical v1 decisions, AI recommendations, and mechanical validation do not establish effective
+v2 verification. Hashes detect corruption and inconsistent history, not reviewer identity or
+authorship. An internally valid ledger prefix cannot prove that its final events were not deleted;
+the later v2 finalized manifest must bind the complete ledger, event count, and terminal event
+hash. Stage 1 does not wire the library into review or promotion and does not alter any dataset.
+
 ## Corpus and splits
 
 `evals/datasets/corpus-pins.yaml` records each source repository's full commit SHA, upstream
@@ -108,3 +160,149 @@ implementation turn; the inventory below is regenerated from the JSONL files by
 | Answerable | 0 |
 | Unanswerable | 0 |
 <!-- GENERATED_DATASET_COUNTS_END -->
+
+## Exploratory retrieval evaluation
+
+`docspilot eval-retrieval` runs retrieval-only measurements against an explicit provisional
+schema-v2 tuning split and the locally cached pinned corpus/index. Reports are labeled
+`EXPLORATORY - NOT FINAL BENCHMARK RESULTS`; this command does not read the test split or alter
+dataset files. Its primary match requires the retrieved chunk to have the gold evidence source
+and URL and contain the complete verbatim quote. The separately reported heuristic uses the
+existing two-token evidence overlap matcher. Reports count gold quotes that cannot fit inside any
+single indexed chunk so chunk-boundary limitations remain visible. Strict/heuristic disagreements
+and up to twenty strict misses at rank ten are saved with per-query retrieval results and input
+fingerprints. Synthetic questions were generated from the same documentation corpus, so lexical
+retrieval results may benefit from passage-conditioned wording. These exploratory measurements
+are not final benchmark claims and do not use provisional Class D annotations as ground truth.
+
+The `--retrieval-mode` option compares `hybrid` (the default), `bm25`, and `dense` using the
+existing service toggles. BM25-only does not construct or query the dense embedder; dense-only
+does not build or query the BM25 index. Fusion is separately selected with
+`DOCSPILOT_RETRIEVAL_FUSION_STRATEGY=unified_global_rrf|hierarchical_rrf`; the default is
+`unified_global_rrf`. `docspilot search` and `eval-retrieval` accept `--fusion-strategy` to override
+the setting for one command. Hierarchical retrieval fuses dense and BM25 within each source, then
+fuses source rankings. Unified global hybrid retrieval builds one cached BM25 pool over selected
+source chunks (shared IDF and average document length), merges dense candidates by cosine, and
+performs one global RRF. Dense-only and BM25-only use their respective global ranking without an
+RRF operation. Recreating the retrieval service after an index rebuild refreshes loaded chunks and
+cached BM25 pools; an existing service does not watch Qdrant for live changes. Unified dense
+merging requires compatible model/dimension metadata and cosine collections. Reranking is a
+post-fusion stage; query rewriting remains an independent setting.
+
+An optional `eval-retrieval --questions-file <path>` JSONL accepts `{library, question, page_url,
+exact_quote}` records and `{library, question, page_url, exact_quotes}` records for multiple evidence
+passages on one page. The legacy single-quote form remains supported. Every quote in a list must be
+distinct and an exact substring of the dataset's locally pinned page; any invalid row aborts before
+retrieval or report writing. Strict hit means at least one supplied quote is retrieved, while strict
+recall is the fraction of supplied quotes retrieved. This mode is intended for user-supplied
+questions; none are bundled or generated by the evaluator.
+
+The unified global experiment used the 147-question tuning pool and reported strict Hit@10 100/147,
+strict recall@10 0.6565, strict MRR@10 0.4237, and page Hit@10 132/147 in
+`evals/reports/m4b-unified-global-rrf/`. This same-pool comparison is optimization-biased: the
+questions were generated from the same documentation corpus, and the results lack independent
+semantic verification. They are exploratory observations, not final benchmark claims or proof of
+answer accuracy. Unified global RRF is now the configured default; hierarchical RRF remains
+selectable. The live production-path result is stored separately when run, with timing fields
+measured around actual service queries.
+Latencies from separate processes remain exploratory observations, not controlled performance
+benchmarks.
+
+### Provider request budgets for live generation evaluations
+
+`ProviderAttemptBudget` is an evaluation-owned, concurrency-safe counter injected into the
+HTTP provider adapter. Each explicit HTTP attempt reserves one unit immediately before
+`httpx` dispatch. Reservations are conservative: a cancellation after reservation is not
+refunded, and local dispatch does not prove that a provider received or billed the request.
+Explicit retries reserve separate units; fallback generators must receive the same budget
+instance. Exhaustion raises a distinct `ProviderBudgetExhausted` outcome before dispatch,
+which the streaming service reports as `budget_exhausted`, never as an abstention or answer.
+Cache hits bypass transport and do not consume attempts. Synthetic generation evaluation
+continues to use disposable in-memory caches. Controlled live comparisons should disable the
+cache (or use isolated namespaces) and share one budget across questions and paired arms.
+
+The adapter uses direct `httpx` streaming without SDK retries, configured automatic retries,
+redirect following, reconnects, or network work during initialization. Its visible retry loop
+is budgeted. The counter reports configured, reserved, locally dispatched, successful and
+failed attempts, cache hits, and budget blocks; it cannot establish provider-side billing or
+receipt. Provider, model, pricing, free-tier eligibility and account billing must be reviewed
+separately. No live provider evaluation was performed as part of this implementation, and the
+synthetic-only evaluation command sends no provider requests.
+
+For a future ten-question smoke test, the required controls are: ten logical requests, a shared
+budget of ten outbound attempts, one explicitly approved provider and model, zero retries,
+fallback disabled, cache disabled or isolated, the existing request timeout, and stop-on-budget
+exhaustion. Provider/model values remain unset until separately approved after availability and
+pricing review; no configuration is treated as evidence of free-tier access.
+
+The controlled CLI's dry-run planning form is:
+
+```powershell
+uv run docspilot eval-generation --controlled-provider --input <questions.jsonl> `
+  --provider <approved-provider> --model <approved-model> --attempt-budget 10 `
+  --timeout 30 --retrieval-strategy unified_global_rrf --dry-run
+```
+
+Add `--retrieval-strategy hierarchical_rrf` a second time for a paired plan. This command
+validates input and prints a plan only; it does not read credentials, initialize retrieval,
+create the output directory, or send requests. Live execution is a separate path that requires
+explicit `--live-authorized`, selected-provider credentials, and a new output directory; it can
+send provider requests and should be run only after separate approval.
+
+## Schema-v2 finalized artifact contract (Stage 3C)
+
+The internal manifest-v2 contract binds final split bytes, replay-derived ledger state and revision
+occurrences, conversion and promotion source snapshots, corpus pins, the separately fingerprinted
+indexed document contents, candidate exclusions, threshold counts, and exposure partitions. Its
+canonical SHA-256 seal checks internal consistency; it does not authenticate who created or
+approved the artifact.
+
+Structural verification is self-contained and replays the copied ledger and provenance. Full
+evidence verification additionally requires the locally available pinned corpus and confirms that
+every supplied source/URL and quote resolves in the indexed document inventory. Empty evidence is
+allowed where the review schema does not require a quote, including Class D evidence-based
+abstention. Test provenance remains `exposed_validation`; unavailable pilot exposure records remain
+unknown. The staged writer remains internal and public v2 `--apply` remains disabled pending
+Stage 3E exposure-registry integration. Read-only finalized-v2 loading is available through
+`load_finalized_v2_structural` or `load_finalized_v2_full`; callers must request an explicit
+validation level through `load_versioned_split` when dispatching finalized schema-v2 data. Both
+validate the entire artifact before returning either split. Only full validation against a local
+pinned corpus is evaluation-ready; structural validation alone must not be treated as evidence
+validated. V1 sealed bytes and explicit legacy-v1 loading remain supported, while v1 paths reject
+directories carrying schema-v2 artifacts.
+
+## Synthetic generation infrastructure (M4C.1)
+
+Run `uv run docspilot eval-generation --synthetic-only` for controlled cases A–M. The runner
+passes fixture responses and controlled exceptions through the existing `answer_events` and
+grounding/citation validation path using an in-memory cache double. It constructs no HTTP
+provider, retrieval client, embedding model, or evaluation dataset. Provider and finalized modes
+are refused. The report records mechanical response/citation outcomes separately from optional
+semantic expectation labels supplied by the synthetic fixtures; no semantic judge or similarity
+heuristic is used. Fixture labels describe test expectations, not model quality. Reports are
+written to a new `evals/reports/m4c1-synthetic-generation/` directory and are never overwritten.
+
+This report evaluates generation evaluation infrastructure using controlled synthetic responses.
+It does not measure the answer quality, hallucination rate or faithfulness of an actual language
+model.
+
+### Read-only corpus Git metadata investigation
+
+The M4C.1 integrity investigation found 644 additional Git-internal files in the FastAPI corpus
+object pack directory: 161 complete `.pack`, `.idx`, `.promisor`, and `.rev` groups, totaling
+547,471 bytes. Both corpus clones use `partialclonefilter=blob:none`; lazy object retrieval is the
+likely cause, but the cause was not conclusively established. All 9,662 files in the earlier
+protected snapshot retained their sizes and SHA-256 hashes. FastAPI remained at
+`79cab5bed28b24d92c185d236feb33f5783dfeb3`, Pydantic at
+`becee9cc0ef8132e854762448fde76aa56608c6b`, and the indexed document fingerprint remained
+`469debda2168774f7f9e7cff61a285edec30c79bdf8083d147be9aac8dbdd2bf`. Qdrant files, historical
+datasets, review logs, and existing evaluation reports were unchanged. The owner accepted this
+specific 644-file Git metadata exception; it does not authorize corpus-content, dataset, index, or
+report changes.
+
+A later pre-execution inventory for the corrective M4C.1 run found 184 further FastAPI pack files
+(46 complete four-file groups; 270,487 bytes) beyond the earlier snapshot. Their origin is
+unconfirmed and they are not included in the owner's accepted 644-file exception. They were left
+untouched. For future read-only corpus Git audits, set
+`GIT_NO_LAZY_FETCH=1` and `GIT_OPTIONAL_LOCKS=0` before running Git commands, and avoid commands
+that can trigger object retrieval or maintenance.
